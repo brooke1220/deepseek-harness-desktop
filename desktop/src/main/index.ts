@@ -18,9 +18,17 @@ let window: BrowserWindow | undefined
 let controller: HarnessController | undefined
 let tray: Tray | undefined
 let isQuitting = false
+let activeHarnessUrl: string | undefined
 
 function rendererEntry(): string {
   return join(__dirname, '../renderer/index.html')
+}
+
+function loadDesktopShell(browserWindow: BrowserWindow): Promise<void> {
+  if (process.env.ELECTRON_RENDERER_URL !== undefined) {
+    return browserWindow.loadURL(process.env.ELECTRON_RENDERER_URL)
+  }
+  return browserWindow.loadFile(rendererEntry())
 }
 
 function createWindow(): BrowserWindow {
@@ -39,10 +47,12 @@ function createWindow(): BrowserWindow {
     },
   })
 
-  if (process.env.ELECTRON_RENDERER_URL !== undefined) {
-    void browserWindow.loadURL(process.env.ELECTRON_RENDERER_URL)
+  const status = controller?.getStatus()
+  if (status?.state === 'ready' && status.url !== undefined) {
+    activeHarnessUrl = status.url
+    void browserWindow.loadURL(status.url)
   } else {
-    void browserWindow.loadFile(rendererEntry())
+    void loadDesktopShell(browserWindow)
   }
 
   browserWindow.on('minimize', () => {
@@ -85,8 +95,28 @@ function installTray(): void {
 }
 
 function publishStatus(status: HarnessStatus): void {
-  if (window !== undefined && !window.isDestroyed()) {
-    window.webContents.send('harness:status', status)
+  const browserWindow = window
+  if (browserWindow === undefined || browserWindow.isDestroyed()) return
+
+  if (status.state === 'ready' && status.url !== undefined) {
+    activeHarnessUrl = status.url
+    if (browserWindow.webContents.getURL() !== status.url) {
+      void browserWindow.loadURL(status.url)
+    }
+    return
+  }
+
+  const harnessUrl = activeHarnessUrl
+  activeHarnessUrl = undefined
+  if (isQuitting) return
+
+  const currentUrl = browserWindow.webContents.getURL()
+  if (harnessUrl !== undefined && currentUrl.startsWith(harnessUrl)) {
+    void loadDesktopShell(browserWindow).then(() => {
+      if (!browserWindow.isDestroyed()) browserWindow.webContents.send('harness:status', status)
+    })
+  } else {
+    browserWindow.webContents.send('harness:status', status)
   }
 }
 

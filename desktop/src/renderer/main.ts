@@ -33,7 +33,6 @@ appRoot.innerHTML = `
         <pre id="diagnostics-text"></pre>
       </details>
     </section>
-    <iframe id="harness" title="DeepSeek Harness" hidden></iframe>
   </main>
 `
 
@@ -41,7 +40,6 @@ const statusElement = document.querySelector<HTMLSpanElement>('#status')!
 const messageElement = document.querySelector<HTMLParagraphElement>('#message')!
 const diagnosticsElement = document.querySelector<HTMLPreElement>('#diagnostics-text')!
 const splashElement = document.querySelector<HTMLElement>('#splash')!
-const frameElement = document.querySelector<HTMLIFrameElement>('#harness')!
 
 function render(status: HarnessStatus): void {
   const labels: Record<HarnessStatus['state'], string> = {
@@ -60,13 +58,10 @@ function render(status: HarnessStatus): void {
   ].join('\n')
 
   if (status.state === 'ready' && status.url !== undefined) {
-    messageElement.textContent = '本地服务已就绪，正在加载工作台…'
-    splashElement.hidden = true
-    frameElement.hidden = false
-    if (frameElement.src !== status.url) frameElement.src = status.url
+    splashElement.hidden = false
+    messageElement.textContent = '本地服务已就绪，正在打开工作台…'
   } else {
     splashElement.hidden = false
-    frameElement.hidden = true
     messageElement.textContent = status.error ?? (status.state === 'starting' ? '正在启动本地 Harness 服务…' : '服务尚未运行。')
   }
 }
