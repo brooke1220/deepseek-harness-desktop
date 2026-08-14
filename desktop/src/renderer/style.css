@@ -1,0 +1,24 @@
+:root {
+  color-scheme: dark;
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  background: #0b1020;
+  color: #e8ecf7;
+}
+
+* { box-sizing: border-box; }
+html, body, #app { width: 100%; height: 100%; margin: 0; overflow: hidden; }
+body { background: radial-gradient(circle at 50% -10%, #273765 0, #0b1020 45%); }
+
+.status { margin-bottom: 4px; padding: 5px 10px; border: 1px solid #2f3b5d; border-radius: 999px; font-size: 12px; color: #aeb9d7; }
+.status-ready { color: #8ee5bb; border-color: rgba(87, 205, 145, .35); }
+.status-error { color: #ff9a9a; border-color: rgba(255, 107, 107, .4); }
+.workspace { width: 100%; height: 100%; position: relative; }
+#harness { width: 100%; height: 100%; border: 0; background: #fff; }
+.splash { position: absolute; inset: 0; display: grid; place-items: center; align-content: center; gap: 14px; text-align: center; }
+.splash[hidden], #harness[hidden] { display: none; }
+.splash-orb { display: grid; place-items: center; width: 64px; height: 64px; border-radius: 22px; margin-bottom: 6px; color: white; font-size: 28px; background: linear-gradient(135deg, #657cff, #9e6bff); box-shadow: 0 18px 50px rgba(92, 112, 255, .4); }
+.splash h1 { margin: 0; font-size: 23px; letter-spacing: -.02em; }
+.splash p { max-width: 680px; margin: 0; color: #9ca9c9; white-space: pre-wrap; }
+.diagnostics { width: min(760px, 84vw); margin-top: 18px; text-align: left; color: #7180a2; font-size: 11px; }
+.diagnostics summary { cursor: pointer; }
+.diagnostics pre { max-height: 180px; overflow: auto; padding: 12px; border: 1px solid #27304a; border-radius: 8px; white-space: pre-wrap; background: rgba(4, 7, 16, .45); }

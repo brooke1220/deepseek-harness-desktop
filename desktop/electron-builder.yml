@@ -1,0 +1,60 @@
+appId: ai.deepseek.desktop
+productName: DeepSeek Desktop
+
+artifactName: DeepSeek-Desktop-${version}-${os}-${arch}.${ext}
+
+asar: true
+asarUnpack:
+  - resources/**
+npmRebuild: false
+nodeGypRebuild: false
+
+files:
+  - out/**/*
+  - resources/**/*
+  - package.json
+
+extraResources:
+  - from: staging/harness
+    to: harness
+    filter:
+      - "**/*"
+      # The production dependencies below are copied through a dedicated
+      # resource entry. electron-builder otherwise omits nested node_modules
+      # while it copies this directory.
+      - "!node_modules{,/**/*}"
+  - from: staging/harness/node_modules
+    to: harness/node_modules
+    filter:
+      - "**/*"
+  - from: staging/node
+    to: node
+    filter:
+      - "**/*"
+
+directories:
+  output: dist
+
+win:
+  icon: resources/deepseek.ico
+  target:
+    - nsis
+  executableName: deepseek-desktop
+
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: DeepSeek Desktop
+  uninstallDisplayName: DeepSeek Desktop
+
+mac:
+  icon: resources/deepseek.icns
+  target:
+    - dmg
+    - zip
+  category: public.app-category.developer-tools
+
+dmg:
+  title: DeepSeek Desktop ${version}

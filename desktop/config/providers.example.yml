@@ -1,0 +1,29 @@
+# 复制需要的内容到 Harness home 的 settings.yaml，或直接在 Harness 的
+# 设置 -> Models 页面添加。不要把真实 API key 写进此文件。
+#
+# 桌面端默认使用 Harness 原生的 ~/.dsh；也可以在启动前通过 DSH_HOME
+# 指定其他位置。启动页的“运行信息”可以看到实际路径。
+
+llm-pi-ai:
+  providers:
+    # 已被 pi-ai catalog 认识的提供方：通常只需要 apiKeyEnv。
+    openai:
+      apiKeyEnv: OPENAI_API_KEY
+      models:
+        - id: gpt-4o-mini
+    anthropic:
+      apiKeyEnv: ANTHROPIC_API_KEY
+      models:
+        - id: claude-sonnet-4-5
+
+    # OpenAI 兼容网关或自建服务：provider id 可以自定义。
+    my-gateway:
+      displayName: 我的网关
+      apiKeyEnv: MY_GATEWAY_API_KEY
+      api: openai-completions
+      baseURL: https://example.com/v1
+      models:
+        - id: my-model
+          name: My Model
+          contextWindow: 131072
+          maxTokens: 8192

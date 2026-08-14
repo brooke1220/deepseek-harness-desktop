@@ -1,0 +1,8 @@
+.pnpm-store
+.dsh
+node_modules
+desktop/node_modules
+desktop/out
+desktop/dist
+desktop/staging
+desktop/.cache
