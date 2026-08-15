@@ -25,6 +25,8 @@ DSH_HARNESS_DIR=/absolute/path/to/harness pnpm dev
 
 Harness 运行后会直接铺满桌面窗口。最小化或关闭窗口时应用会隐藏到系统托盘，Harness 服务保持运行；可从托盘菜单重新显示主窗口或彻底退出。启动失败时窗口内会显示诊断信息。
 
+桌面壳层会在 Harness 页面就绪后注入 `src/main/harness-style.ts` 中的本地样式覆盖。该文件目前将侧边栏顶部的「新会话」按钮显示为带编辑图标的通栏矩形；覆盖只属于 Electron，不修改 Harness 源码或 Web 构建产物。
+
 ## 打包
 
 请从上级工作区运行发行命令：

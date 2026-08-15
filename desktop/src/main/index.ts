@@ -10,6 +10,7 @@ import { mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { HarnessController, resolveHarnessDir, type HarnessStatus } from './harness'
+import { HARNESS_CUSTOM_CSS } from './harness-style'
 import trayIconPath from '../../resources/trayTemplate.png?asset'
 
 app.setName('DeepSeek Desktop')
@@ -31,6 +32,19 @@ function loadDesktopShell(browserWindow: BrowserWindow): Promise<void> {
   return browserWindow.loadFile(rendererEntry())
 }
 
+function installHarnessStyles(browserWindow: BrowserWindow): void {
+  browserWindow.webContents.on('dom-ready', () => {
+    const harnessUrl = activeHarnessUrl
+    if (harnessUrl === undefined) return
+
+    const currentUrl = browserWindow.webContents.getURL()
+    if (!URL.canParse(currentUrl) || !URL.canParse(harnessUrl)) return
+    if (new URL(currentUrl).origin !== new URL(harnessUrl).origin) return
+
+    void browserWindow.webContents.insertCSS(HARNESS_CUSTOM_CSS, { cssOrigin: 'user' })
+  })
+}
+
 function createWindow(): BrowserWindow {
   const browserWindow = new BrowserWindow({
     width: 1440,
@@ -46,6 +60,8 @@ function createWindow(): BrowserWindow {
       preload: join(__dirname, '../preload/index.cjs'),
     },
   })
+
+  installHarnessStyles(browserWindow)
 
   const status = controller?.getStatus()
   if (status?.state === 'ready' && status.url !== undefined) {
