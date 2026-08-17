@@ -10,6 +10,7 @@ import { mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { HarnessController, resolveHarnessDir, type HarnessStatus } from './harness'
+import { HARNESS_RECENT_MENU_SCRIPT } from './harness-menu'
 import { HARNESS_CUSTOM_CSS } from './harness-style'
 import trayIconPath from '../../resources/trayTemplate.png?asset'
 
@@ -32,7 +33,7 @@ function loadDesktopShell(browserWindow: BrowserWindow): Promise<void> {
   return browserWindow.loadFile(rendererEntry())
 }
 
-function installHarnessStyles(browserWindow: BrowserWindow): void {
+function installHarnessPresentation(browserWindow: BrowserWindow): void {
   browserWindow.webContents.on('dom-ready', () => {
     const harnessUrl = activeHarnessUrl
     if (harnessUrl === undefined) return
@@ -42,6 +43,9 @@ function installHarnessStyles(browserWindow: BrowserWindow): void {
     if (new URL(currentUrl).origin !== new URL(harnessUrl).origin) return
 
     void browserWindow.webContents.insertCSS(HARNESS_CUSTOM_CSS, { cssOrigin: 'user' })
+    void browserWindow.webContents.executeJavaScript(HARNESS_RECENT_MENU_SCRIPT, true).catch((error: unknown) => {
+      console.error('Cannot install the Harness recent menu:', error)
+    })
   })
 }
 
@@ -61,7 +65,7 @@ function createWindow(): BrowserWindow {
     },
   })
 
-  installHarnessStyles(browserWindow)
+  installHarnessPresentation(browserWindow)
 
   const status = controller?.getStatus()
   if (status?.state === 'ready' && status.url !== undefined) {
