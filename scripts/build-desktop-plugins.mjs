@@ -63,7 +63,7 @@ run('typescript', 'tsc', ['--project', 'tsconfig.json', '--noEmit'])
 if (typecheckOnly) process.exit(0)
 
 rmSync(join(plugin, 'lib'), { recursive: true, force: true })
-run('tsdown', 'tsdown', [])
+run('tsdown', 'tsdown', ['--config-loader', 'tsx'])
 
 for (const filename of ['lib/index.js', 'lib/client.js', 'lib/client.js.map']) {
   if (!existsSync(join(plugin, filename))) fail(`Harness 插件构建后缺少 ${filename}`)

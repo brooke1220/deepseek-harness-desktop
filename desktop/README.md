@@ -25,9 +25,22 @@ DSH_HARNESS_DIR=/absolute/path/to/harness pnpm dev
 
 Harness 运行后会直接铺满桌面窗口。最小化或关闭窗口时应用会隐藏到系统托盘，Harness 服务保持运行；可从托盘菜单重新显示主窗口或彻底退出。启动失败时窗口内会显示诊断信息。
 
-侧边栏的「最近」会话和「新会话」外观由 `harness-plugins/recent-menu` 提供。它是 Desktop 自己维护的 Harness Client Plugin：使用 Harness 的会话 store、打开会话服务和插件生命周期，并用 React 渲染真实的最近会话。启动时 Desktop 只把插件链接到 `$DSH_HOME/profiles/node_modules`，再通过独立 patch 加载；不会安装或写入 `harness/`，因此 Harness checkout 可以直接替换或同步上游。
+侧边栏的「最近」和「新建纯对话」由 `harness-plugins/recent-menu` 提供，数据来自用户的 DeepSeek 网页账号，不再混入 Harness 项目会话。点击纯对话后，插件临时接管主对话区域；打开任意项目会话会立即恢复 Harness 原界面，正在进行的纯对话生成不会因此被取消。若 Harness Renderer 在生成期间重载，插件会从主进程的内存快照恢复当前请求，并按事件序号续接后续增量。新建入口先打开本地空白页，第一次发送时才创建云端会话。
+
+首次使用会打开应用内的 DeepSeek 官方登录页。登录窗口使用独立的 `persist:deepseek-chat` Electron 分区，不启用 Node、preload、弹窗或网页权限；Cookie 和捕获到的必要客户端请求头不会传给 Renderer。菜单中的「退出 DeepSeek」只清除此应用的专用登录分区和内存凭据，不影响系统浏览器。消息历史、标题和删除均以 DeepSeek 服务端为准，本地只保存最后使用的界面模式和会话 ID，不另建聊天数据库。
+
+纯对话首版支持文本、DeepThink、联网搜索、Markdown/代码、流式停止与重试、重命名和云端删除，不支持附件或多模态。它使用 DeepSeek 网页的未公开 `/api/v0` 协议，协议可能随时变化；适配器会严格校验响应，发现不兼容时显示「需要更新应用」，不会猜测字段、回退嵌入网页或绕过验证码、设备校验、PoW、风控和限流。发布或使用前应确认符合 DeepSeek 当前服务条款。
+
+启动时 Desktop 只把插件链接到 `$DSH_HOME/profiles/node_modules`，再通过独立 patch 加载；不会安装或写入 `harness/`，因此 Harness checkout 可以直接替换或同步上游。
 
 Harness 当前没有在工作区树内部开放追加插槽。插件先注册到官方的 `sidebar.footer.action`，再用一个隔离的 DOM 定位器和 React Portal 把内容放回原来的工作区树末尾；除这个布局兼容层外，不再由 Electron 执行字符串脚本或使用 `document.createElement` 组装菜单。若单独启动 `desktop/`，`pnpm dev` 和 `pnpm build` 会先自动编译该插件；也可用 `DSH_RECENT_MENU_PLUGIN_DIR` 指向一个已经构建的插件目录。
+
+协议 fixtures 和状态机测试使用合成脱敏内容，不包含 Token、Cookie 或真实提示词与回复：
+
+```sh
+cd /Users/pengboting/Downloads/deepseek/desktop
+pnpm test
+```
 
 ## 打包
 
@@ -59,8 +72,10 @@ pnpm build:win         # 在 Windows 上生成当前架构的 NSIS
 ```text
 desktop/
 ├── harness-plugins/ Harness 外置 Client Plugin，不写入上游目录
-├── src/main/       Electron 主进程，管理 Harness 子进程
-├── src/preload/    最小化 IPC 桥接
+├── src/main/       Electron 主进程，管理 Harness 与 DeepSeek 私有协议
+├── src/preload/    固定方法的最小化 IPC 桥接
 ├── src/renderer/   Electron + Vite 外壳页面
+├── src/shared/     主进程、preload 和插件共享的纯对话协议类型
+├── tests/          脱敏协议 fixtures、IPC 与状态机测试
 └── config/         多服务商配置模板
 ```

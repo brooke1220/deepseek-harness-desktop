@@ -10,6 +10,7 @@
     "dev": "pnpm run build:plugins && electron-vite dev",
     "build": "pnpm run build:plugins && electron-vite build",
     "preview": "electron-vite preview",
+    "test": "node tests/run.mjs",
     "typecheck": "tsc --noEmit && node ../scripts/build-desktop-plugins.mjs --typecheck-only"
   },
   "devDependencies": {

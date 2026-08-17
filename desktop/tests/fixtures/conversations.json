@@ -1,0 +1,22 @@
+{
+  "code": 0,
+  "msg": "",
+  "data": {
+    "biz_data": {
+      "chat_sessions": [
+        {
+          "id": "session_older",
+          "title": "Fixture older",
+          "updated_at": 1700000000
+        },
+        {
+          "id": "session_newer",
+          "title": "Fixture newer",
+          "updated_at": "2026-08-17T04:00:00.000Z"
+        }
+      ],
+      "has_more": true,
+      "next_cursor": "cursor/next+1=="
+    }
+  }
+}

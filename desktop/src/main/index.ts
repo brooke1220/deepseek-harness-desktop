@@ -4,6 +4,7 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  shell,
   Tray,
 } from 'electron'
 import { mkdirSync } from 'node:fs'
@@ -15,12 +16,16 @@ import {
   resolveRecentMenuPluginDir,
   type HarnessStatus,
 } from './harness'
+import { registerDeepSeekChatIpc } from './deepseek-chat/ipc'
+import { DeepSeekChatService } from './deepseek-chat/service'
+import { DEEPSEEK_CHAT_IPC, type DesktopChatEvent } from '../shared/deepseek-chat'
 import trayIconPath from '../../resources/trayTemplate.png?asset'
 
 app.setName('DeepSeek Desktop')
 
 let window: BrowserWindow | undefined
 let controller: HarnessController | undefined
+let chatService: DeepSeekChatService | undefined
 let tray: Tray | undefined
 let isQuitting = false
 let activeHarnessUrl: string | undefined
@@ -50,6 +55,28 @@ function createWindow(): BrowserWindow {
       sandbox: true,
       preload: join(__dirname, '../preload/index.cjs'),
     },
+  })
+
+  browserWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (url.startsWith('https://') || url.startsWith('http://') || url.startsWith('mailto:')) {
+      void shell.openExternal(url)
+    }
+    return { action: 'deny' }
+  })
+  browserWindow.webContents.on('will-navigate', (event, target) => {
+    let allowed = target.startsWith('file:')
+    if (!allowed && activeHarnessUrl !== undefined) {
+      try {
+        allowed = new URL(target).origin === new URL(activeHarnessUrl).origin
+      } catch {
+        allowed = false
+      }
+    }
+    if (allowed) return
+    event.preventDefault()
+    if (target.startsWith('https://') || target.startsWith('http://') || target.startsWith('mailto:')) {
+      void shell.openExternal(target)
+    }
   })
 
   const status = controller?.getStatus()
@@ -160,10 +187,23 @@ function registerIpc(): void {
   ipcMain.handle('harness:status', () => controller?.getStatus())
 }
 
+function publishChatEvent(event: DesktopChatEvent): void {
+  const browserWindow = window
+  if (browserWindow === undefined || browserWindow.isDestroyed()) return
+  browserWindow.webContents.send(DEEPSEEK_CHAT_IPC.event, event)
+}
+
 app.whenReady().then(async () => {
   registerIpc()
   installTray()
   window = createWindow()
+  chatService = new DeepSeekChatService({
+    getMainWindow: () => window === undefined || window.isDestroyed() ? undefined : window,
+    statePath: join(app.getPath('userData'), 'deepseek-chat-state.json'),
+    publish: publishChatEvent,
+  })
+  registerDeepSeekChatIpc(chatService, () => activeHarnessUrl)
+  chatService.initialize()
   await bootHarness()
 
   app.on('activate', () => {
@@ -176,5 +216,6 @@ app.on('before-quit', (event) => {
 
   event.preventDefault()
   isQuitting = true
+  chatService?.dispose()
   void (controller?.stop() ?? Promise.resolve()).finally(() => app.quit())
 })

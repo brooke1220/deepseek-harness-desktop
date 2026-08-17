@@ -1,0 +1,71 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import test from 'node:test'
+import {
+  assertHarnessOrigin,
+  validateCursor,
+  validateId,
+  validateOptions,
+  validateSendRequest,
+  validateTitle,
+  validateUiState,
+} from '../src/main/deepseek-chat/ipc-validation'
+
+test('IPC origin validation accepts only the active Harness origin', () => {
+  assert.doesNotThrow(() => assertHarnessOrigin(
+    'http://127.0.0.1:4317/workspace?tab=chat',
+    'http://127.0.0.1:4317/',
+  ))
+  assert.throws(() => assertHarnessOrigin(
+    'http://127.0.0.1:4318/',
+    'http://127.0.0.1:4317/',
+  ), /非 Harness/)
+  assert.throws(() => assertHarnessOrigin('https://chat.deepseek.com/', undefined), /尚未就绪/)
+  assert.throws(() => assertHarnessOrigin('not a url', 'http://127.0.0.1:4317/'), /非 Harness/)
+})
+
+test('IPC validates identifiers and opaque pagination cursors independently', () => {
+  assert.equal(validateId('session_Abc-123', '对话 ID'), 'session_Abc-123')
+  assert.throws(() => validateId('../session', '对话 ID'), /无效/)
+  assert.equal(validateCursor('cursor/current+0=='), 'cursor/current+0==')
+  assert.equal(validateCursor(undefined), undefined)
+  assert.throws(() => validateCursor('bad\ncursor'), /无效/)
+  assert.throws(() => validateCursor('x'.repeat(513)), /无效/)
+})
+
+test('IPC validates text length, options, and UI mode', () => {
+  assert.deepEqual(validateSendRequest({
+    conversationId: 'session_1',
+    prompt: '  fixture prompt  ',
+    options: { thinkingEnabled: true, searchEnabled: false },
+  }), {
+    conversationId: 'session_1',
+    prompt: 'fixture prompt',
+    options: { thinkingEnabled: true, searchEnabled: false },
+  })
+  assert.throws(() => validateSendRequest({ prompt: ' ', options: {} }), /消息长度/)
+  assert.throws(() => validateSendRequest({
+    prompt: 'x'.repeat(100_001),
+    options: { thinkingEnabled: false, searchEnabled: false },
+  }), /消息长度/)
+  assert.deepEqual(validateOptions({ thinkingEnabled: false, searchEnabled: true }), {
+    thinkingEnabled: false,
+    searchEnabled: true,
+  })
+  assert.throws(() => validateOptions({ thinkingEnabled: 'yes', searchEnabled: false }), /选项/)
+  assert.equal(validateTitle('  Fixture title  '), 'Fixture title')
+  assert.throws(() => validateTitle('x'.repeat(201)), /标题长度/)
+  assert.deepEqual(validateUiState({ mode: 'chat', conversationId: 'session_1' }), {
+    mode: 'chat',
+    conversationId: 'session_1',
+  })
+  assert.throws(() => validateUiState({ mode: 'admin' }), /界面模式/)
+})
+
+test('preload exposes fixed chat methods without credentials or generic networking', () => {
+  const preload = readFileSync(new URL('../src/preload/index.ts', import.meta.url), 'utf8')
+  assert.doesNotMatch(preload, /\bfetch\s*[:=(]/)
+  assert.doesNotMatch(preload, /\bcookie\b/i)
+  assert.doesNotMatch(preload, /\bauthorization\b/i)
+  assert.match(preload, /removeListener\(DEEPSEEK_CHAT_IPC\.event, handler\)/)
+})

@@ -1,4 +1,17 @@
 import { contextBridge, ipcRenderer } from 'electron'
+import type {
+  AuthStatus,
+  ConversationDetail,
+  ConversationPage,
+  ConversationSummary,
+  DeepSeekChatBridge,
+  DesktopChatEvent,
+  DesktopChatRuntimeState,
+  DesktopChatUiState,
+  SendMessageReceipt,
+  SendMessageRequest,
+} from '../shared/deepseek-chat'
+import { DEEPSEEK_CHAT_IPC } from '../shared/deepseek-chat'
 
 interface HarnessStatus {
   state: 'starting' | 'ready' | 'stopped' | 'error'
@@ -9,6 +22,48 @@ interface HarnessStatus {
   error?: string
 }
 
+const chat: DeepSeekChatBridge = {
+  getAuthStatus: (): Promise<AuthStatus> => ipcRenderer.invoke(DEEPSEEK_CHAT_IPC.authStatus),
+  openLogin: (): Promise<void> => ipcRenderer.invoke(DEEPSEEK_CHAT_IPC.openLogin),
+  logout: (): Promise<void> => ipcRenderer.invoke(DEEPSEEK_CHAT_IPC.logout),
+  listConversations: (cursor?: string): Promise<ConversationPage> => (
+    ipcRenderer.invoke(DEEPSEEK_CHAT_IPC.listConversations, cursor)
+  ),
+  getConversation: (conversationId: string): Promise<ConversationDetail> => (
+    ipcRenderer.invoke(DEEPSEEK_CHAT_IPC.getConversation, conversationId)
+  ),
+  createConversation: (): Promise<ConversationSummary> => (
+    ipcRenderer.invoke(DEEPSEEK_CHAT_IPC.createConversation)
+  ),
+  sendMessage: (request: SendMessageRequest): Promise<SendMessageReceipt> => (
+    ipcRenderer.invoke(DEEPSEEK_CHAT_IPC.sendMessage, request)
+  ),
+  stopGeneration: (requestId: string): Promise<void> => (
+    ipcRenderer.invoke(DEEPSEEK_CHAT_IPC.stopGeneration, requestId)
+  ),
+  retryMessage: (requestId: string): Promise<SendMessageReceipt> => (
+    ipcRenderer.invoke(DEEPSEEK_CHAT_IPC.retryMessage, requestId)
+  ),
+  renameConversation: (conversationId: string, title: string): Promise<void> => (
+    ipcRenderer.invoke(DEEPSEEK_CHAT_IPC.renameConversation, conversationId, title)
+  ),
+  deleteConversation: (conversationId: string): Promise<void> => (
+    ipcRenderer.invoke(DEEPSEEK_CHAT_IPC.deleteConversation, conversationId)
+  ),
+  getRuntimeState: (): Promise<DesktopChatRuntimeState> => (
+    ipcRenderer.invoke(DEEPSEEK_CHAT_IPC.getRuntimeState)
+  ),
+  getUiState: (): Promise<DesktopChatUiState> => ipcRenderer.invoke(DEEPSEEK_CHAT_IPC.getUiState),
+  setUiState: (state: DesktopChatUiState): Promise<void> => (
+    ipcRenderer.invoke(DEEPSEEK_CHAT_IPC.setUiState, state)
+  ),
+  onEvent: (listener: (event: DesktopChatEvent) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, payload: DesktopChatEvent): void => listener(payload)
+    ipcRenderer.on(DEEPSEEK_CHAT_IPC.event, handler)
+    return () => ipcRenderer.removeListener(DEEPSEEK_CHAT_IPC.event, handler)
+  },
+}
+
 contextBridge.exposeInMainWorld('desktop', {
   getHarnessStatus: (): Promise<HarnessStatus | undefined> => ipcRenderer.invoke('harness:status'),
   onHarnessStatus: (listener: (status: HarnessStatus) => void): (() => void) => {
@@ -16,4 +71,5 @@ contextBridge.exposeInMainWorld('desktop', {
     ipcRenderer.on('harness:status', handler)
     return () => ipcRenderer.removeListener('harness:status', handler)
   },
+  chat,
 })

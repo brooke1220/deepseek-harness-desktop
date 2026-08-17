@@ -1,0 +1,12 @@
+{
+  "code": 0,
+  "msg": "",
+  "data": {
+    "biz_data": {
+      "chat_session": {
+        "id": "session_created",
+        "title": ""
+      }
+    }
+  }
+}

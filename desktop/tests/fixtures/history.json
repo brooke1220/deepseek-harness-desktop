@@ -1,0 +1,32 @@
+{
+  "code": 0,
+  "msg": "",
+  "data": {
+    "biz_data": {
+      "chat_session": {
+        "id": "session_newer",
+        "title": "Fixture history"
+      },
+      "chat_messages": [
+        {
+          "message_id": 1001,
+          "role": "USER",
+          "content": "[fixture user text]"
+        },
+        {
+          "message_id": 1002,
+          "role": "ASSISTANT",
+          "content": "[fixture assistant text]",
+          "thinking_content": "[fixture reasoning]",
+          "search_results": [
+            {
+              "title": "Fixture source",
+              "url": "https://example.test/source",
+              "snippet": "Fixture snippet"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
