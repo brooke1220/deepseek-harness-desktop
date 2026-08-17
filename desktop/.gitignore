@@ -4,4 +4,5 @@ dist
 staging
 .cache
 .runtime-*
+harness-plugins/*/lib
 *.log

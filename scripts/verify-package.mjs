@@ -1,21 +1,24 @@
 import {
   constants,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readlinkSync,
   readdirSync,
   rmSync,
+  symlinkSync,
 } from 'node:fs'
 import { accessSync } from 'node:fs'
 import { spawn, spawnSync } from 'node:child_process'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
-import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 const root = resolve(import.meta.dirname, '..')
 const desktop = join(root, 'desktop')
 const dist = join(desktop, 'dist')
+const recentMenuPackage = '@deepseek-ai/dsh-client-desktop-recent-menu'
 
 function fail(message) {
   console.error(`\n[deepseek] 打包验证失败：${message}`)
@@ -62,9 +65,17 @@ async function availablePort() {
   })
 }
 
-async function verifyWebStartup(harnessDir, nodeBinary, entry, home) {
+async function verifyWebStartup(harnessDir, nodeBinary, entry, home, pluginDir) {
   const port = await availablePort()
-  const child = spawn(nodeBinary, [entry, 'web', '--port', String(port)], {
+  const pluginLink = join(home, 'profiles', 'node_modules', ...recentMenuPackage.split('/'))
+  mkdirSync(dirname(pluginLink), { recursive: true })
+  symlinkSync(pluginDir, pluginLink, 'junction')
+  const child = spawn(nodeBinary, [
+    entry,
+    'web',
+    '--patch', join(pluginDir, 'cordis.patch.yml'),
+    '--port', String(port),
+  ], {
     cwd: harnessDir,
     env: { ...process.env, DSH_HOME: home, DSH_NODE_BINARY: nodeBinary },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -86,7 +97,20 @@ async function verifyWebStartup(harnessDir, nodeBinary, entry, home) {
         const response = await fetch(`http://127.0.0.1:${port}`, {
           signal: AbortSignal.timeout(1_500),
         })
-        if (response.ok || response.status < 500) return
+        if (response.ok || response.status < 500) {
+          const html = await response.text()
+          if (!html.includes(recentMenuPackage)) {
+            fail(`Harness Web manifest 未包含 Desktop 插件：\n${diagnostics.trim()}`)
+          }
+          const bundle = await fetch(
+            `http://127.0.0.1:${port}/plugins/${recentMenuPackage}/client.js`,
+            { signal: AbortSignal.timeout(1_500) },
+          )
+          if (!bundle.ok || !(await bundle.text()).includes(recentMenuPackage)) {
+            fail(`Harness Web 无法提供 Desktop 插件 bundle：HTTP ${String(bundle.status)}`)
+          }
+          return
+        }
       } catch {
         // The packaged server is still starting.
       }
@@ -164,12 +188,20 @@ function verifyPortableLinks(directory) {
 
 async function verifyRuntime(resources) {
   const harnessDir = join(resources, 'harness')
+  const pluginDir = join(resources, 'desktop-plugins', 'recent-menu')
   const entry = join(harnessDir, 'lib', 'bin.js')
   const nodeBinary = platform === 'win32'
     ? join(resources, 'node', 'node.exe')
     : join(resources, 'node', 'bin', 'node')
   if (!existsSync(entry)) fail(`缺少 Harness CLI：${entry}`)
   if (!existsSync(nodeBinary)) fail(`缺少内置 Node：${nodeBinary}`)
+  for (const filename of ['package.json', 'cordis.patch.yml', 'lib/index.js', 'lib/client.js']) {
+    if (!existsSync(join(pluginDir, filename))) fail(`缺少 Desktop Harness 插件资源：${filename}`)
+  }
+  const pluginManifest = JSON.parse(readFileSync(join(pluginDir, 'package.json'), 'utf8'))
+  if (pluginManifest.name !== recentMenuPackage) {
+    fail(`Desktop Harness 插件包名不匹配：${String(pluginManifest.name)}`)
+  }
   accessSync(nodeBinary, constants.X_OK)
   verifyPortableLinks(harnessDir)
 
@@ -186,7 +218,7 @@ async function verifyRuntime(resources) {
     run(nodeBinary, [entry, 'web', '--help'], harnessDir, {
       env: { ...process.env, DSH_HOME: smokeHome },
     })
-    await verifyWebStartup(harnessDir, nodeBinary, entry, smokeHome)
+    await verifyWebStartup(harnessDir, nodeBinary, entry, smokeHome, pluginDir)
   } finally {
     rmSync(smokeHome, { recursive: true, force: true })
   }

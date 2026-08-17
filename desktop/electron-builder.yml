@@ -31,6 +31,12 @@ extraResources:
     to: node
     filter:
       - "**/*"
+  - from: harness-plugins/recent-menu
+    to: desktop-plugins/recent-menu
+    filter:
+      - package.json
+      - cordis.patch.yml
+      - "lib/**/*"
 
 directories:
   output: dist

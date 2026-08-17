@@ -25,7 +25,9 @@ DSH_HARNESS_DIR=/absolute/path/to/harness pnpm dev
 
 Harness 运行后会直接铺满桌面窗口。最小化或关闭窗口时应用会隐藏到系统托盘，Harness 服务保持运行；可从托盘菜单重新显示主窗口或彻底退出。启动失败时窗口内会显示诊断信息。
 
-桌面壳层会在 Harness 页面就绪后注入 `src/main/harness-style.ts` 中的本地样式覆盖。该文件目前将侧边栏顶部的「新会话」按钮显示为带编辑图标的通栏矩形；覆盖只属于 Electron，不修改 Harness 源码或 Web 构建产物。
+侧边栏的「最近」会话和「新会话」外观由 `harness-plugins/recent-menu` 提供。它是 Desktop 自己维护的 Harness Client Plugin：使用 Harness 的会话 store、打开会话服务和插件生命周期，并用 React 渲染真实的最近会话。启动时 Desktop 只把插件链接到 `$DSH_HOME/profiles/node_modules`，再通过独立 patch 加载；不会安装或写入 `harness/`，因此 Harness checkout 可以直接替换或同步上游。
+
+Harness 当前没有在工作区树内部开放追加插槽。插件先注册到官方的 `sidebar.footer.action`，再用一个隔离的 DOM 定位器和 React Portal 把内容放回原来的工作区树末尾；除这个布局兼容层外，不再由 Electron 执行字符串脚本或使用 `document.createElement` 组装菜单。若单独启动 `desktop/`，`pnpm dev` 和 `pnpm build` 会先自动编译该插件；也可用 `DSH_RECENT_MENU_PLUGIN_DIR` 指向一个已经构建的插件目录。
 
 ## 打包
 
@@ -56,6 +58,7 @@ pnpm build:win         # 在 Windows 上生成当前架构的 NSIS
 
 ```text
 desktop/
+├── harness-plugins/ Harness 外置 Client Plugin，不写入上游目录
 ├── src/main/       Electron 主进程，管理 Harness 子进程
 ├── src/preload/    最小化 IPC 桥接
 ├── src/renderer/   Electron + Vite 外壳页面

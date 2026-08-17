@@ -1,9 +1,18 @@
 import { spawn, type ChildProcessByStdio } from 'node:child_process'
 import { createServer } from 'node:net'
-import { existsSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  realpathSync,
+  symlinkSync,
+  unlinkSync,
+} from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
 import { createRequire } from 'node:module'
 import type { Readable } from 'node:stream'
+
+export const RECENT_MENU_PLUGIN_PACKAGE = '@deepseek-ai/dsh-client-desktop-recent-menu'
 
 export interface HarnessStatus {
   state: 'starting' | 'ready' | 'stopped' | 'error'
@@ -16,6 +25,7 @@ export interface HarnessStatus {
 
 interface HarnessControllerOptions {
   harnessDir: string
+  recentMenuPluginDir: string
   homeDir: string
   workspaceDir: string
   nodeBinary: string
@@ -128,6 +138,68 @@ export function resolveHarnessDir(appPath: string, resourcesPath?: string): stri
   return harnessDir
 }
 
+/** Locate the Desktop-owned Harness Client Plugin in development or a packaged app. */
+export function resolveRecentMenuPluginDir(appPath: string, resourcesPath?: string): string {
+  const candidates = [
+    process.env.DSH_RECENT_MENU_PLUGIN_DIR,
+    resourcesPath === undefined ? undefined : join(resourcesPath, 'desktop-plugins/recent-menu'),
+    resolve(appPath, 'harness-plugins/recent-menu'),
+  ].filter((candidate): candidate is string => candidate !== undefined)
+
+  const pluginDir = candidates.find(candidate => (
+    existsSync(join(candidate, 'package.json'))
+    && existsSync(join(candidate, 'cordis.patch.yml'))
+    && existsSync(join(candidate, 'lib/index.js'))
+    && existsSync(join(candidate, 'lib/client.js'))
+  ))
+  if (pluginDir === undefined) {
+    throw new Error(
+      'Cannot find the built recent-menu plugin. Run pnpm build:app, or set DSH_RECENT_MENU_PLUGIN_DIR.',
+    )
+  }
+  return pluginDir
+}
+
+/** Expose the external package to Harness without installing it into Harness itself. */
+function linkRecentMenuPlugin(homeDir: string, pluginDir: string): void {
+  const target = resolve(pluginDir)
+  const link = join(homeDir, 'profiles/node_modules', ...RECENT_MENU_PLUGIN_PACKAGE.split('/'))
+  mkdirSync(dirname(link), { recursive: true })
+
+  const pointsToTarget = (): boolean => {
+    try {
+      return realpathSync(link) === realpathSync(target)
+    } catch {
+      return false
+    }
+  }
+
+  let stat: ReturnType<typeof lstatSync> | undefined
+  try {
+    stat = lstatSync(link)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+  if (stat !== undefined) {
+    if (!stat.isSymbolicLink()) {
+      throw new Error(`${link} exists and is not a symlink; cannot expose the Desktop Harness plugin`)
+    }
+    if (pointsToTarget()) return
+    unlinkSync(link)
+  }
+
+  try {
+    symlinkSync(target, link, 'junction')
+  } catch (error) {
+    // Concurrent Desktop launches may create the same link between lstat and symlink.
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST'
+      || !lstatSync(link).isSymbolicLink()
+      || !pointsToTarget()) {
+      throw error
+    }
+  }
+}
+
 export class HarnessController {
   private child: HarnessProcess | undefined
   private status: HarnessStatus
@@ -159,6 +231,7 @@ export class HarnessController {
 
   private async startInternal(): Promise<void> {
     this.update({ state: 'starting', error: undefined })
+    linkRecentMenuPlugin(this.options.homeDir, this.options.recentMenuPluginDir)
     this.port = await availablePort(this.options.preferredPort)
     const url = `http://127.0.0.1:${this.port}`
     const builtEntry = [
@@ -168,10 +241,15 @@ export class HarnessController {
     const sourceEntry = join(this.options.harnessDir, 'apps/cli/src/bin.ts')
     const tsxLoader = resolveTsxLoader(this.options.harnessDir)
     let args: string[]
+    const webArgs = [
+      'web',
+      '--patch', join(this.options.recentMenuPluginDir, 'cordis.patch.yml'),
+      '--port', String(this.port),
+    ]
     if (builtEntry !== undefined) {
-      args = [builtEntry, 'web', '--port', String(this.port)]
+      args = [builtEntry, ...webArgs]
     } else if (existsSync(sourceEntry) && tsxLoader !== undefined) {
-      args = ['--import', tsxLoader, sourceEntry, 'web', '--port', String(this.port)]
+      args = ['--import', tsxLoader, sourceEntry, ...webArgs]
     } else {
       throw new Error('Harness is not built and its tsx source loader is unavailable; run pnpm setup from the workspace root')
     }

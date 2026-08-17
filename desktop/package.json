@@ -6,10 +6,11 @@
   "type": "module",
   "main": "out/main/index.js",
   "scripts": {
-    "dev": "electron-vite dev",
-    "build": "electron-vite build",
+    "build:plugins": "node ../scripts/build-desktop-plugins.mjs",
+    "dev": "pnpm run build:plugins && electron-vite dev",
+    "build": "pnpm run build:plugins && electron-vite build",
     "preview": "electron-vite preview",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit && node ../scripts/build-desktop-plugins.mjs --typecheck-only"
   },
   "devDependencies": {
     "@types/node": "^22.14.0",

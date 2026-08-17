@@ -9,9 +9,12 @@ import {
 import { mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { homedir } from 'node:os'
-import { HarnessController, resolveHarnessDir, type HarnessStatus } from './harness'
-import { HARNESS_RECENT_MENU_SCRIPT } from './harness-menu'
-import { HARNESS_CUSTOM_CSS } from './harness-style'
+import {
+  HarnessController,
+  resolveHarnessDir,
+  resolveRecentMenuPluginDir,
+  type HarnessStatus,
+} from './harness'
 import trayIconPath from '../../resources/trayTemplate.png?asset'
 
 app.setName('DeepSeek Desktop')
@@ -33,22 +36,6 @@ function loadDesktopShell(browserWindow: BrowserWindow): Promise<void> {
   return browserWindow.loadFile(rendererEntry())
 }
 
-function installHarnessPresentation(browserWindow: BrowserWindow): void {
-  browserWindow.webContents.on('dom-ready', () => {
-    const harnessUrl = activeHarnessUrl
-    if (harnessUrl === undefined) return
-
-    const currentUrl = browserWindow.webContents.getURL()
-    if (!URL.canParse(currentUrl) || !URL.canParse(harnessUrl)) return
-    if (new URL(currentUrl).origin !== new URL(harnessUrl).origin) return
-
-    void browserWindow.webContents.insertCSS(HARNESS_CUSTOM_CSS, { cssOrigin: 'user' })
-    void browserWindow.webContents.executeJavaScript(HARNESS_RECENT_MENU_SCRIPT, true).catch((error: unknown) => {
-      console.error('Cannot install the Harness recent menu:', error)
-    })
-  })
-}
-
 function createWindow(): BrowserWindow {
   const browserWindow = new BrowserWindow({
     width: 1440,
@@ -64,8 +51,6 @@ function createWindow(): BrowserWindow {
       preload: join(__dirname, '../preload/index.cjs'),
     },
   })
-
-  installHarnessPresentation(browserWindow)
 
   const status = controller?.getStatus()
   if (status?.state === 'ready' && status.url !== undefined) {
@@ -150,12 +135,14 @@ function resolveNodeBinary(): string {
 
 async function bootHarness(): Promise<void> {
   const harnessDir = resolveHarnessDir(app.getAppPath(), process.resourcesPath)
+  const recentMenuPluginDir = resolveRecentMenuPluginDir(app.getAppPath(), process.resourcesPath)
   const homeDir = process.env.DSH_HOME ?? join(homedir(), '.dsh')
   const workspaceDir = process.env.DSH_WORKSPACE_DIR
     ?? (app.isPackaged ? join(app.getPath('documents'), 'DeepSeek Workspace') : resolve(harnessDir, '..'))
   mkdirSync(workspaceDir, { recursive: true })
   controller = new HarnessController({
     harnessDir,
+    recentMenuPluginDir,
     homeDir,
     workspaceDir,
     nodeBinary: resolveNodeBinary(),

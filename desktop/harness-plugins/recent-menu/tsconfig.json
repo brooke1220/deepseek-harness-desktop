@@ -1,0 +1,21 @@
+{
+  "extends": "../../../harness/tsconfig.base.client.json",
+  "compilerOptions": {
+    "composite": false,
+    "declaration": false,
+    "declarationMap": false,
+    "incremental": false,
+    "noEmit": true,
+    "rootDir": "src",
+    "typeRoots": ["../../../harness/apps/web/node_modules/@types"],
+    "types": ["react", "react-dom"]
+  },
+  "include": ["src"],
+  "references": [
+    { "path": "../../../harness/vendor/cordis" },
+    { "path": "../../../harness/packages/client/ui-slots" },
+    { "path": "../../../harness/packages/client/runtime" },
+    { "path": "../../../harness/packages/client/ui-layout" },
+    { "path": "../../../harness/packages/client/ui-sidebar" }
+  ]
+}
