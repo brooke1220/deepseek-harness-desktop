@@ -29,7 +29,7 @@ Harness 运行后会直接铺满桌面窗口。最小化或关闭窗口时应用
 
 首次使用会打开应用内的 DeepSeek 官方登录页。登录窗口使用独立的 `persist:deepseek-chat` Electron 分区，不启用 Node、preload、弹窗或网页权限；Cookie 和捕获到的必要客户端请求头不会传给 Renderer。菜单中的「退出 DeepSeek」只清除此应用的专用登录分区和内存凭据，不影响系统浏览器。消息历史、标题和删除均以 DeepSeek 服务端为准，本地只保存最后使用的界面模式和会话 ID，不另建聊天数据库。
 
-纯对话首版支持文本、DeepThink、联网搜索、Markdown/代码、流式停止与重试、重命名和云端删除，不支持附件或多模态。它使用 DeepSeek 网页的未公开 `/api/v0` 协议，协议可能随时变化；适配器会严格校验响应，发现不兼容时显示「需要更新应用」，不会猜测字段、回退嵌入网页或绕过验证码、设备校验、PoW、风控和限流。发布或使用前应确认符合 DeepSeek 当前服务条款。
+纯对话首版支持文本、DeepThink、联网搜索、Markdown/代码、流式停止与重试、重命名和云端删除，不支持附件或多模态。它使用 DeepSeek 网页的未公开 `/api/v0` 协议，协议可能随时变化；发送消息前会从 DeepSeek 官方静态域名加载并在进程内缓存官方 WASM，执行服务端下发的 `DeepSeekHashV1` PoW challenge。适配器会严格校验响应，发现不兼容时显示「需要更新应用」，不会猜测字段、回退嵌入网页或绕过验证码、设备校验、WAF、其他风控和限流。发布或使用前应确认符合 DeepSeek 当前服务条款。
 
 启动时 Desktop 只把插件链接到 `$DSH_HOME/profiles/node_modules`，再通过独立 patch 加载；不会安装或写入 `harness/`，因此 Harness checkout 可以直接替换或同步上游。
 

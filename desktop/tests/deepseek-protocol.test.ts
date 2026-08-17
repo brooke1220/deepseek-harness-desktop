@@ -12,6 +12,7 @@ import {
   DeepSeekStreamError,
   DeepSeekWebAdapter,
   SseDecoder,
+  type DeepSeekPowChallenge,
 } from '../src/main/deepseek-chat/protocol'
 
 test('login uses the official DeepSeek sign-in entry', () => {
@@ -47,11 +48,44 @@ function jsonResponse(body: unknown, status = 200): Response {
   })
 }
 
+const POW_CHALLENGE: DeepSeekPowChallenge = {
+  algorithm: 'DeepSeekHashV1',
+  challenge: '7ffc9d19b6eed96a6fca68f8ffe30ee61035d4959e4180f187bf85b356016a96',
+  salt: '3bde54628ea8413fee87',
+  signature: 'ce4678cf7a1290c2a7ac88c4195a5b8497e5fc4b0e8044e804f5a6f3af6fe462',
+  difficulty: 144000,
+  expireAt: 1775380966945,
+  targetPath: '/api/v0/chat/completion',
+}
+
+function powChallengeResponse(challenge: DeepSeekPowChallenge = POW_CHALLENGE): Response {
+  return jsonResponse({
+    code: 0,
+    data: {
+      biz_data: {
+        challenge: {
+          algorithm: challenge.algorithm,
+          challenge: challenge.challenge,
+          salt: challenge.salt,
+          signature: challenge.signature,
+          difficulty: challenge.difficulty,
+          expire_at: challenge.expireAt,
+          expire_after: 300000,
+          target_path: challenge.targetPath,
+        },
+      },
+    },
+  })
+}
+
 function adapter(session: FakeSession): DeepSeekWebAdapter {
   return new DeepSeekWebAdapter(session as unknown as Session, () => ({
     authorization: 'Bearer [fixture-redacted]',
     'x-client-version': 'fixture-version',
-  }))
+  }), async challenge => {
+    assert.deepEqual(challenge, POW_CHALLENGE)
+    return 107544
+  })
 }
 
 function streamResponse(chunks: string[]): Response {
@@ -62,6 +96,11 @@ function streamResponse(chunks: string[]): Response {
       controller.close()
     },
   }), { headers: { 'content-type': 'text/event-stream; charset=utf-8' } })
+}
+
+function streamResponseWithContentType(chunks: string[], contentType: string): Response {
+  const response = streamResponse(chunks)
+  return new Response(response.body, { headers: { 'content-type': contentType } })
 }
 
 test('SSE decoder preserves frames across CRLF chunk boundaries', () => {
@@ -178,12 +217,15 @@ test('adapter maps auth, paginated conversations, history, creation, rename, and
 
 test('adapter sends a fixed completion request and parses chunked SSE', async () => {
   const session = new FakeSession()
-  session.responses.push(streamResponse([
-    'data: {"p":"response/thinking_content","o":"APPEND","v":"rea',
-    'son"}\r\n\r\ndata: {"p":"response/content","o":"APPEND","v":"ans',
-    'wer"}\n\ndata: {"p":"response/search_results","o":"SET","v":[{"title":"Source","url":"https://example.test"}]}\n\n',
-    'data: [DONE]\n\n',
-  ]))
+  session.responses.push(
+    powChallengeResponse(),
+    streamResponse([
+      'data: {"p":"response/thinking_content","o":"APPEND","v":"rea',
+      'son"}\r\n\r\ndata: {"p":"response/content","o":"APPEND","v":"ans',
+      'wer"}\n\ndata: {"p":"response/search_results","o":"SET","v":[{"title":"Source","url":"https://example.test"}]}\n\n',
+      'data: [DONE]\n\n',
+    ]),
+  )
   const events: unknown[] = []
   await adapter(session).complete(
     'session_1',
@@ -200,6 +242,9 @@ test('adapter sends a fixed completion request and parses chunked SSE', async ()
     { type: 'done' },
   ])
   assert.deepEqual(JSON.parse(String(session.calls[0]?.init.body)), {
+    target_path: '/api/v0/chat/completion',
+  })
+  assert.deepEqual(JSON.parse(String(session.calls[1]?.init.body)), {
     chat_session_id: 'session_1',
     parent_message_id: 1002,
     prompt: '[fixture prompt]',
@@ -207,13 +252,106 @@ test('adapter sends a fixed completion request and parses chunked SSE', async ()
     thinking_enabled: true,
     search_enabled: true,
   })
+  const headers = session.calls[1]?.init.headers as Record<string, string>
+  const challengeHeaders = session.calls[0]?.init.headers as Record<string, string>
+  assert.equal(challengeHeaders['x-ds-pow-response'], undefined)
+  assert.deepEqual(
+    JSON.parse(Buffer.from(headers['x-ds-pow-response'] ?? '', 'base64').toString('utf8')),
+    {
+      algorithm: POW_CHALLENGE.algorithm,
+      challenge: POW_CHALLENGE.challenge,
+      salt: POW_CHALLENGE.salt,
+      answer: 107544,
+      signature: POW_CHALLENGE.signature,
+      target_path: POW_CHALLENGE.targetPath,
+    },
+  )
+})
+
+test('adapter rejects an unsupported PoW challenge before completion', async () => {
+  const session = new FakeSession()
+  session.responses.push(jsonResponse({
+    code: 0,
+    data: {
+      biz_data: {
+        challenge: {
+          algorithm: 'DeepSeekHashV2',
+          challenge: POW_CHALLENGE.challenge,
+          salt: POW_CHALLENGE.salt,
+          signature: POW_CHALLENGE.signature,
+          difficulty: POW_CHALLENGE.difficulty,
+          expire_at: POW_CHALLENGE.expireAt,
+          target_path: POW_CHALLENGE.targetPath,
+        },
+      },
+    },
+  }))
+
+  await assert.rejects(
+    adapter(session).complete(
+      'session_1',
+      1002,
+      '[fixture prompt]',
+      { thinkingEnabled: false, searchEnabled: false },
+      new AbortController().signal,
+      () => {},
+    ),
+    /unsupported PoW algorithm/,
+  )
+  assert.equal(session.calls.length, 1)
+})
+
+test('adapter accepts compatible mislabeled completion streams and parses JSON errors', async () => {
+  const mislabeled = new FakeSession()
+  mislabeled.responses.push(
+    powChallengeResponse(),
+    streamResponseWithContentType([
+      'data: {"p":"response/content","o":"APPEND","v":"answer"}\n\n',
+      'data: [DONE]\n\n',
+    ], 'text/plain; charset=utf-8'),
+  )
+  const events: unknown[] = []
+  await adapter(mislabeled).complete(
+    'session_1',
+    1002,
+    '[fixture prompt]',
+    { thinkingEnabled: false, searchEnabled: false },
+    new AbortController().signal,
+    event => events.push(event),
+  )
+  assert.deepEqual(events, [
+    { type: 'content', delta: 'answer' },
+    { type: 'done' },
+  ])
+
+  const rejected = new FakeSession()
+  rejected.responses.push(
+    powChallengeResponse(),
+    jsonResponse({ code: 400, msg: 'fixture completion rejected' }),
+  )
+  await assert.rejects(
+    adapter(rejected).complete(
+      'session_1',
+      1002,
+      '[fixture prompt]',
+      { thinkingEnabled: false, searchEnabled: false },
+      new AbortController().signal,
+      () => {},
+    ),
+    error => error instanceof DeepSeekRequestError
+      && error.status === 400
+      && error.message.includes('fixture completion rejected'),
+  )
 })
 
 test('adapter rejects a completion stream that closes without an explicit terminal event', async () => {
   const session = new FakeSession()
-  session.responses.push(streamResponse([
-    'data: {"p":"response/content","o":"APPEND","v":"partial"}\n\n',
-  ]))
+  session.responses.push(
+    powChallengeResponse(),
+    streamResponse([
+      'data: {"p":"response/content","o":"APPEND","v":"partial"}\n\n',
+    ]),
+  )
   const events: unknown[] = []
   await assert.rejects(
     adapter(session).complete(

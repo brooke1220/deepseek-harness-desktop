@@ -11,7 +11,7 @@ import type {
 export const DEEPSEEK_CHAT_ORIGIN = 'https://chat.deepseek.com'
 export const DEEPSEEK_SIGN_IN_URL = `${DEEPSEEK_CHAT_ORIGIN}/sign_in`
 export const DEEPSEEK_API_BASE = `${DEEPSEEK_CHAT_ORIGIN}/api/v0`
-export const DEEPSEEK_PROTOCOL_REVISION = 'web-v0-2026-08-17.7'
+export const DEEPSEEK_PROTOCOL_REVISION = 'web-v0-2026-08-17.10'
 
 export class DeepSeekAuthError extends Error {}
 export class DeepSeekRateLimitError extends Error {}
@@ -29,12 +29,6 @@ interface ApiEnvelope {
   data?: { biz_data?: unknown }
 }
 
-interface StreamPacket {
-  p: string
-  o: string
-  v: unknown
-}
-
 export type CompletionDelta =
   | { type: 'content'; delta: string }
   | { type: 'reasoning'; delta: string }
@@ -43,6 +37,21 @@ export type CompletionDelta =
 
 export type AuthHeaders = Readonly<Record<string, string>>
 export type WireMessageId = string | number
+
+export interface DeepSeekPowChallenge {
+  algorithm: 'DeepSeekHashV1'
+  challenge: string
+  salt: string
+  signature: string
+  difficulty: number
+  expireAt: number
+  targetPath: '/api/v0/chat/completion'
+}
+
+export type SolveDeepSeekPow = (
+  challenge: DeepSeekPowChallenge,
+  signal: AbortSignal,
+) => Promise<number>
 
 export interface FetchedConversation {
   detail: ConversationDetail
@@ -113,6 +122,57 @@ function envelope(value: unknown): ApiEnvelope {
 function bizData(value: unknown): Record<string, unknown> {
   const parsed = envelope(value)
   return record(record(parsed.data, 'response.data').biz_data, 'response.data.biz_data')
+}
+
+function powChallenge(value: unknown): DeepSeekPowChallenge {
+  const candidate = record(value, 'pow challenge')
+  const algorithm = string(candidate.algorithm, 'pow challenge.algorithm')
+  if (algorithm !== 'DeepSeekHashV1') {
+    throw new DeepSeekProtocolError(
+      `unsupported PoW algorithm ${JSON.stringify(algorithm)} (${DEEPSEEK_PROTOCOL_REVISION})`,
+    )
+  }
+  const difficulty = number(candidate.difficulty, 'pow challenge.difficulty')
+  const expireAt = number(candidate.expire_at, 'pow challenge.expire_at')
+  const targetPath = string(candidate.target_path, 'pow challenge.target_path')
+  if (!Number.isSafeInteger(difficulty) || difficulty <= 0) {
+    throw new DeepSeekProtocolError(
+      `pow challenge.difficulty is invalid (${DEEPSEEK_PROTOCOL_REVISION})`,
+    )
+  }
+  if (!Number.isSafeInteger(expireAt) || expireAt <= 0) {
+    throw new DeepSeekProtocolError(
+      `pow challenge.expire_at is invalid (${DEEPSEEK_PROTOCOL_REVISION})`,
+    )
+  }
+  if (targetPath !== '/api/v0/chat/completion') {
+    throw new DeepSeekProtocolError(
+      `unsupported PoW target ${JSON.stringify(targetPath)} (${DEEPSEEK_PROTOCOL_REVISION})`,
+    )
+  }
+  return {
+    algorithm,
+    challenge: string(candidate.challenge, 'pow challenge.challenge'),
+    salt: string(candidate.salt, 'pow challenge.salt'),
+    signature: string(candidate.signature, 'pow challenge.signature'),
+    difficulty,
+    expireAt,
+    targetPath,
+  }
+}
+
+function powHeader(challenge: DeepSeekPowChallenge, answer: number): string {
+  if (!Number.isSafeInteger(answer) || answer < 0) {
+    throw new DeepSeekProtocolError(`PoW answer is invalid (${DEEPSEEK_PROTOCOL_REVISION})`)
+  }
+  return Buffer.from(JSON.stringify({
+    algorithm: challenge.algorithm,
+    challenge: challenge.challenge,
+    salt: challenge.salt,
+    answer,
+    signature: challenge.signature,
+    target_path: challenge.targetPath,
+  }), 'utf8').toString('base64')
 }
 
 function timestamp(value: unknown): number {
@@ -242,28 +302,37 @@ function summary(value: unknown, index: number): ConversationSummary {
   }
 }
 
+export interface SseFrame {
+  event?: string
+  data: string
+}
+
 export class SseDecoder {
   private buffer = ''
 
-  public push(chunk: string): string[] {
+  public push(chunk: string): SseFrame[] {
     this.buffer = `${this.buffer}${chunk}`.replaceAll('\r\n', '\n')
-    const frames: string[] = []
+    const frames: SseFrame[] = []
     while (true) {
       const boundary = this.buffer.indexOf('\n\n')
       if (boundary < 0) break
       const frame = this.buffer.slice(0, boundary)
       this.buffer = this.buffer.slice(boundary + 2)
-      const data = frame
-        .split('\n')
+      const lines = frame.split('\n')
+      const event = lines
+        .find(line => line.startsWith('event:'))
+        ?.slice(6)
+        .trim()
+      const data = lines
         .filter(line => line.startsWith('data:'))
         .map(line => line.slice(5).trimStart())
         .join('\n')
-      if (data !== '') frames.push(data)
+      if (data !== '') frames.push({ ...(event === undefined ? {} : { event }), data })
     }
     return frames
   }
 
-  public finish(): string[] {
+  public finish(): SseFrame[] {
     if (this.buffer.trim() === '') return []
     const frames = this.push('\n\n')
     this.buffer = ''
@@ -271,34 +340,253 @@ export class SseDecoder {
   }
 }
 
-export function decodeCompletionFrame(data: string): CompletionDelta[] {
-  if (data === '[DONE]') return [{ type: 'done' }]
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(data)
-  } catch {
-    throw new DeepSeekProtocolError(`completion stream contains invalid JSON (${DEEPSEEK_PROTOCOL_REVISION})`)
+interface CompletionFragment {
+  type: string
+  content: string
+}
+
+const COMPLETION_OPERATIONS = new Set(['SET', 'APPEND', 'REPLACE', 'PATCH', 'BATCH'])
+const COMPLETION_METADATA_PATHS = new Set([
+  'response/message_id',
+  'response/parent_id',
+  'response/role',
+  'response/thinking_enabled',
+  'response/search_enabled',
+  'response/conversation_mode',
+  'response/has_pending_fragment',
+  'response/search_status',
+  'response/accumulated_token_usage',
+  'response/quasi_status',
+])
+
+function normalizedPath(path: string): string {
+  return path.replace(/^\/+|\/+$/g, '')
+}
+
+function joinedPath(parent: string, child: string): string {
+  const normalizedParent = normalizedPath(parent)
+  const normalizedChild = normalizedPath(child)
+  if (normalizedParent === '') return normalizedChild
+  if (normalizedChild === '') return normalizedParent
+  return `${normalizedParent}/${normalizedChild}`
+}
+
+export class CompletionDecoder {
+  private currentPath: string | undefined
+  private currentOperation = 'SET'
+  private readonly fragments: CompletionFragment[] = []
+  private readonly sourcesByUrl = new Map<string, ChatSource>()
+  private complete = false
+
+  public push(frame: SseFrame): CompletionDelta[] {
+    if (this.complete) return []
+    if (frame.event === 'hint') return this.hint(frame.data)
+    if (frame.event === 'ready'
+      || frame.event === 'update_session'
+      || frame.event === 'title'
+      || frame.event === 'close') return []
+    if (frame.data === '[DONE]') return this.finish()
+
+    const packet = this.jsonRecord(frame.data)
+    if (packet.p !== undefined) {
+      this.currentPath = string(packet.p, 'completion packet.p')
+    }
+    if (packet.o !== undefined) {
+      this.currentOperation = string(packet.o, 'completion packet.o')
+      if (!COMPLETION_OPERATIONS.has(this.currentOperation)) {
+        throw new DeepSeekProtocolError(
+          `unsupported completion operation ${JSON.stringify(this.currentOperation)} (${DEEPSEEK_PROTOCOL_REVISION})`,
+        )
+      }
+    }
+    if (!Object.hasOwn(packet, 'v')) {
+      throw new DeepSeekProtocolError(`completion packet is missing v (${DEEPSEEK_PROTOCOL_REVISION})`)
+    }
+
+    if (this.currentPath === undefined) {
+      const snapshot = packet.v
+      if (snapshot !== null && typeof snapshot === 'object' && !Array.isArray(snapshot)) {
+        const response = (snapshot as Record<string, unknown>).response
+        if (response !== undefined) return this.snapshot(response)
+      }
+      throw new DeepSeekProtocolError(
+        `completion packet has no patch path (${DEEPSEEK_PROTOCOL_REVISION})`,
+      )
+    }
+
+    const path = normalizedPath(this.currentPath)
+    if (this.currentOperation === 'BATCH') return this.batch(path, packet.v)
+    return this.apply(path, this.currentOperation, packet.v)
   }
-  const packet = record(parsed, 'completion packet') as unknown as StreamPacket
-  if (typeof packet.p !== 'string' || typeof packet.o !== 'string') {
-    throw new DeepSeekProtocolError(`completion packet is missing p/o (${DEEPSEEK_PROTOCOL_REVISION})`)
+
+  private jsonRecord(data: string): Record<string, unknown> {
+    try {
+      return record(JSON.parse(data), 'completion packet')
+    } catch (error) {
+      if (error instanceof DeepSeekProtocolError) throw error
+      throw new DeepSeekProtocolError(
+        `completion stream contains invalid JSON (${DEEPSEEK_PROTOCOL_REVISION})`,
+      )
+    }
   }
-  if (packet.p === 'response/content' && packet.o === 'APPEND') {
-    return [{ type: 'content', delta: string(packet.v, 'completion content') }]
+
+  private hint(data: string): CompletionDelta[] {
+    const hint = this.jsonRecord(data)
+    if (hint.type !== 'error') return []
+    const detail = optionalString(hint.content) ?? 'DeepSeek 返回了生成错误'
+    if (hint.finish_reason === 'rate_limit_reached') throw new DeepSeekRateLimitError(detail)
+    if (hint.finish_reason === 'input_exceeds_limit') throw new DeepSeekRequestError(detail, 400)
+    throw new DeepSeekStreamError(detail)
   }
-  if (packet.p === 'response/thinking_content' && packet.o === 'APPEND') {
-    return [{ type: 'reasoning', delta: string(packet.v, 'completion reasoning') }]
+
+  private snapshot(value: unknown): CompletionDelta[] {
+    const response = record(value, 'completion snapshot.response')
+    const events: CompletionDelta[] = []
+    if (response.fragments !== undefined) {
+      if (!Array.isArray(response.fragments)) {
+        throw new DeepSeekProtocolError(
+          `completion snapshot.fragments is not an array (${DEEPSEEK_PROTOCOL_REVISION})`,
+        )
+      }
+      this.fragments.length = 0
+      events.push(...this.appendFragments(response.fragments))
+    }
+    if (response.status !== undefined) events.push(...this.status(response.status))
+    return events
   }
-  if ((packet.p === 'response/search_results' || packet.p === 'response/sources')
-    && (packet.o === 'SET' || packet.o === 'REPLACE')) {
-    if (!Array.isArray(packet.v)) {
+
+  private batch(parentPath: string, value: unknown): CompletionDelta[] {
+    if (!Array.isArray(value)) {
+      return this.apply(parentPath, 'BATCH', value)
+    }
+    const events: CompletionDelta[] = []
+    let childPath = ''
+    let childOperation = 'SET'
+    for (const candidate of value) {
+      const item = record(candidate, 'completion batch item')
+      if (item.p !== undefined) childPath = string(item.p, 'completion batch item.p')
+      if (item.o !== undefined) {
+        childOperation = string(item.o, 'completion batch item.o')
+        if (!COMPLETION_OPERATIONS.has(childOperation)) {
+          throw new DeepSeekProtocolError(
+            `unsupported completion batch operation ${JSON.stringify(childOperation)} (${DEEPSEEK_PROTOCOL_REVISION})`,
+          )
+        }
+      }
+      if (!Object.hasOwn(item, 'v')) continue
+      const path = joinedPath(parentPath, childPath)
+      events.push(...(childOperation === 'BATCH'
+        ? this.batch(path, item.v)
+        : this.apply(path, childOperation, item.v)))
+    }
+    return events
+  }
+
+  private apply(path: string, operation: string, value: unknown): CompletionDelta[] {
+    if (path === 'response/content') {
+      return [{ type: 'content', delta: string(value, 'completion content') }]
+    }
+    if (path === 'response/thinking_content') {
+      return [{ type: 'reasoning', delta: string(value, 'completion reasoning') }]
+    }
+    if (path === 'response/search_results' || path === 'response/sources') {
+      return this.sources(value)
+    }
+    if (path === 'response/status') return this.status(value)
+    if (path === 'response' && operation === 'PATCH') {
+      const patch = record(value, 'completion response patch')
+      if (patch.status !== undefined) return this.status(patch.status)
+      if (patch.finish_reason === 'stop') return this.finish()
+      return []
+    }
+    if (path === 'response/fragments') {
+      if (operation === 'SET' || operation === 'REPLACE') this.fragments.length = 0
+      return this.appendFragments(Array.isArray(value) ? value : [value])
+    }
+
+    const fragmentMatch = /^response\/fragments\/(-?\d+)\/(.+)$/.exec(path)
+    if (fragmentMatch !== null) {
+      return this.fragmentPatch(Number(fragmentMatch[1]), fragmentMatch[2] ?? '', operation, value)
+    }
+    if (COMPLETION_METADATA_PATHS.has(path) || path.startsWith('response/search_')) return []
+    throw new DeepSeekProtocolError(
+      `unsupported completion event ${path}/${operation} (${DEEPSEEK_PROTOCOL_REVISION})`,
+    )
+  }
+
+  private appendFragments(values: unknown[]): CompletionDelta[] {
+    const events: CompletionDelta[] = []
+    for (const value of values) {
+      const fragment = record(value, 'completion fragment')
+      const type = string(fragment.type, 'completion fragment.type')
+      const content = fragment.content === null || fragment.content === undefined
+        ? ''
+        : string(fragment.content, 'completion fragment.content')
+      this.fragments.push({ type, content })
+      if (content !== '') events.push(...this.fragmentContent(type, content))
+      if (fragment.results !== undefined) events.push(...this.sources(fragment.results))
+      if (fragment.result !== undefined) events.push(...this.sources([fragment.result]))
+    }
+    return events
+  }
+
+  private fragmentPatch(
+    rawIndex: number,
+    field: string,
+    operation: string,
+    value: unknown,
+  ): CompletionDelta[] {
+    const index = rawIndex < 0 ? this.fragments.length + rawIndex : rawIndex
+    const fragment = this.fragments[index]
+    if (fragment === undefined) return []
+    if (field === 'content') {
+      const content = string(value, 'completion fragment content')
+      if (operation === 'APPEND') {
+        fragment.content += content
+        return this.fragmentContent(fragment.type, content)
+      }
+      if (content.startsWith(fragment.content)) {
+        const delta = content.slice(fragment.content.length)
+        fragment.content = content
+        return delta === '' ? [] : this.fragmentContent(fragment.type, delta)
+      }
+      throw new DeepSeekProtocolError(
+        `completion replaced previously streamed content (${DEEPSEEK_PROTOCOL_REVISION})`,
+      )
+    }
+    if (field === 'type') {
+      fragment.type = string(value, 'completion fragment type')
+      return []
+    }
+    if (field === 'results') return this.sources(value)
+    if (field === 'result') return this.sources([value])
+    return []
+  }
+
+  private fragmentContent(type: string, content: string): CompletionDelta[] {
+    if (type === 'THINK') return [{ type: 'reasoning', delta: content }]
+    if (type === 'RESPONSE' || type === 'TEMPLATE_RESPONSE') {
+      return [{ type: 'content', delta: content }]
+    }
+    return []
+  }
+
+  private sources(value: unknown): CompletionDelta[] {
+    if (!Array.isArray(value)) {
       throw new DeepSeekProtocolError(`completion sources are not an array (${DEEPSEEK_PROTOCOL_REVISION})`)
     }
-    return [{ type: 'sources', sources: packet.v.map(source) }]
+    for (const item of value) {
+      const parsed = source(item)
+      this.sourcesByUrl.set(parsed.url, parsed)
+    }
+    return this.sourcesByUrl.size === 0
+      ? []
+      : [{ type: 'sources', sources: [...this.sourcesByUrl.values()] }]
   }
-  if (packet.p === 'response/status' && packet.o === 'SET') {
-    const status = string(packet.v, 'completion status')
-    if (status === 'FINISHED') return [{ type: 'done' }]
+
+  private status(value: unknown): CompletionDelta[] {
+    const status = string(value, 'completion status')
+    if (status === 'FINISHED' || status === 'INCOMPLETE') return this.finish()
     if (status === 'WIP' || status === 'PENDING' || status === 'RUNNING') return []
     if (status === 'FAILED' || status === 'ERROR' || status === 'CANCELLED') {
       throw new DeepSeekStreamError(`DeepSeek completion ended with status ${status}`)
@@ -307,27 +595,23 @@ export function decodeCompletionFrame(data: string): CompletionDelta[] {
       `unsupported completion status ${JSON.stringify(status)} (${DEEPSEEK_PROTOCOL_REVISION})`,
     )
   }
-  if (packet.p === 'response' && packet.o === 'PATCH') {
-    const value = record(packet.v, 'completion response patch')
-    if (value.status === 'FINISHED' || value.finish_reason === 'stop') return [{ type: 'done' }]
+
+  private finish(): CompletionDelta[] {
+    if (this.complete) return []
+    this.complete = true
+    return [{ type: 'done' }]
   }
-  if (packet.p.startsWith('response/search_')) return []
-  if (packet.o === 'SET' && (
-    packet.p === 'response/message_id'
-    || packet.p === 'response/parent_id'
-    || packet.p === 'response/role'
-    || packet.p === 'response/thinking_enabled'
-    || packet.p === 'response/search_enabled'
-  )) return []
-  throw new DeepSeekProtocolError(
-    `unsupported completion event ${packet.p}/${packet.o} (${DEEPSEEK_PROTOCOL_REVISION})`,
-  )
+}
+
+export function decodeCompletionFrame(data: string): CompletionDelta[] {
+  return new CompletionDecoder().push({ data })
 }
 
 export class DeepSeekWebAdapter {
   public constructor(
     private readonly browserSession: Session,
     private readonly getAuthHeaders: () => AuthHeaders,
+    private readonly solvePow: SolveDeepSeekPow,
   ) {}
 
   public async validateAuth(): Promise<void> {
@@ -405,6 +689,13 @@ export class DeepSeekWebAdapter {
     signal: AbortSignal,
     onDelta: (event: CompletionDelta) => void,
   ): Promise<void> {
+    const challengeData = bizData(await this.json('/chat/create_pow_challenge', {
+      method: 'POST',
+      body: JSON.stringify({ target_path: '/api/v0/chat/completion' }),
+      signal,
+    }))
+    const challenge = powChallenge(challengeData.challenge)
+    const answer = await this.solvePow(challenge, signal)
     const response = await this.request('/chat/completion', {
       method: 'POST',
       body: JSON.stringify({
@@ -415,11 +706,28 @@ export class DeepSeekWebAdapter {
         thinking_enabled: options.thinkingEnabled,
         search_enabled: options.searchEnabled,
       }),
+      headers: { 'x-ds-pow-response': powHeader(challenge, answer) },
       signal,
     }, 'text/event-stream')
     const contentType = response.headers.get('content-type')?.toLowerCase() ?? ''
-    if (!contentType.includes('text/event-stream')) {
-      throw new DeepSeekProtocolError(`completion response is not SSE (${DEEPSEEK_PROTOCOL_REVISION})`)
+    if (contentType.includes('json')) {
+      let value: unknown
+      try {
+        value = await response.json()
+      } catch {
+        throw new DeepSeekProtocolError(
+          `completion response is not valid JSON (${DEEPSEEK_PROTOCOL_REVISION})`,
+        )
+      }
+      envelope(value)
+      throw new DeepSeekProtocolError(
+        `completion response unexpectedly returned JSON (${DEEPSEEK_PROTOCOL_REVISION})`,
+      )
+    }
+    if (contentType.includes('text/html')) {
+      throw new DeepSeekProtocolError(
+        `completion response unexpectedly returned HTML (${DEEPSEEK_PROTOCOL_REVISION})`,
+      )
     }
     if (response.body === null) {
       throw new DeepSeekProtocolError(`completion response has no body (${DEEPSEEK_PROTOCOL_REVISION})`)

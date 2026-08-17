@@ -34,6 +34,7 @@ import {
   type WireMessageId,
 } from './protocol'
 import { chromiumUserAgent } from './browser-identity'
+import { DeepSeekPowSolver } from './pow'
 
 const CHAT_PARTITION = 'persist:deepseek-chat'
 const AUTH_HEADER_NAMES = new Set([
@@ -111,9 +112,11 @@ function errorMessage(error: unknown): string {
 
 export class DeepSeekChatService {
   private readonly browserSession = session.fromPartition(CHAT_PARTITION)
+  private readonly powSolver = new DeepSeekPowSolver(this.browserSession)
   private readonly adapter = new DeepSeekWebAdapter(
     this.browserSession,
     () => ({ ...this.authHeaders }),
+    (challenge, signal) => this.powSolver.solve(challenge, signal),
   )
   private readonly activeByRequest = new Map<string, ActiveGeneration>()
   private readonly activeByConversation = new Map<string, string>()

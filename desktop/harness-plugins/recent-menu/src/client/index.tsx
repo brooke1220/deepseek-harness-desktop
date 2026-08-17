@@ -199,17 +199,40 @@ function RecentMenu({ wide, controller }: RecentMenuProps) {
       }
     }
     const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
-    if (!reduceMotion && rowPositions.current.size > 0) {
+    const key = firstVisibleConversation === undefined
+      ? undefined
+      : `${firstVisibleConversation.id}:${firstVisibleConversation.updatedAt}:${firstVisibleConversation.title}`
+    const previousKey = previousFirstConversation.current
+    previousFirstConversation.current = key
+    const firstConversationChanged = key !== undefined && previousKey !== undefined && previousKey !== key
+    if (firstConversationChanged) {
+      root.firstElementChild?.scrollIntoView({
+        behavior: reduceMotion ? 'auto' : 'smooth',
+        block: 'nearest',
+      })
+    }
+
+    const previousPositions = rowPositions.current
+    if (!reduceMotion && previousPositions.size > 0) {
+      const previousBottom = Math.max(...previousPositions.values())
+      const removedVisibleRow = Array.from(previousPositions.keys()).some(id => !nextPositions.has(id))
       for (const row of rows) {
         const conversationId = row.dataset.conversationId
         const previousTop = conversationId === undefined
           ? undefined
-          : rowPositions.current.get(conversationId)
+          : previousPositions.get(conversationId)
         const currentTop = conversationId === undefined
           ? undefined
           : nextPositions.get(conversationId)
-        if (previousTop === undefined || currentTop === undefined) continue
-        const offset = previousTop - currentTop
+        if (currentTop === undefined) continue
+        const entersAtTop = previousTop === undefined
+          && currentTop < 0.5
+          && firstConversationChanged
+          && removedVisibleRow
+        if (previousTop === undefined && !entersAtTop) continue
+        const offset = entersAtTop
+          ? previousBottom + row.getBoundingClientRect().height - currentTop
+          : (previousTop as number) - currentTop
         if (Math.abs(offset) < 0.5) continue
         row.animate(
           [{ transform: `translateY(${offset}px)` }, { transform: 'translateY(0)' }],
@@ -218,16 +241,6 @@ function RecentMenu({ wide, controller }: RecentMenuProps) {
       }
     }
     rowPositions.current = nextPositions
-
-    if (firstVisibleConversation === undefined) return
-    const key = `${firstVisibleConversation.id}:${firstVisibleConversation.updatedAt}:${firstVisibleConversation.title}`
-    const previous = previousFirstConversation.current
-    previousFirstConversation.current = key
-    if (previous === undefined || previous === key) return
-    root.firstElementChild?.scrollIntoView({
-      behavior: reduceMotion ? 'auto' : 'smooth',
-      block: 'nearest',
-    })
   }, [firstVisibleConversation, target, visibleItems])
 
   useEffect(() => {
