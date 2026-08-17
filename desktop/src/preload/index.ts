@@ -44,7 +44,7 @@ const chat: DeepSeekChatBridge = {
   retryMessage: (requestId: string): Promise<SendMessageReceipt> => (
     ipcRenderer.invoke(DEEPSEEK_CHAT_IPC.retryMessage, requestId)
   ),
-  renameConversation: (conversationId: string, title: string): Promise<void> => (
+  renameConversation: (conversationId: string, title: string): Promise<number> => (
     ipcRenderer.invoke(DEEPSEEK_CHAT_IPC.renameConversation, conversationId, title)
   ),
   deleteConversation: (conversationId: string): Promise<void> => (

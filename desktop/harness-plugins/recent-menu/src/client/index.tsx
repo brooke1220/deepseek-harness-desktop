@@ -1,15 +1,26 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
 import type { ClientContext } from '@deepseek-ai/dsh-client-runtime/client'
+import type { ConversationSummary } from '../../../../src/shared/deepseek-chat'
 import {
-  IconCloseFill14, IconNewChatOutline16, IconSearchOutline16, Tooltip,
+  Button,
+  IconCloseFill14,
+  IconEditOutline16,
+  IconEllipsisOutline16,
+  IconNewChatOutline16,
+  IconSearchOutline16,
+  IconTrashOutline16,
+  Menu,
+  Modal,
+  Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
-import { DesktopChatController } from './chat-controller'
+import { DesktopChatController, errorMessage } from './chat-controller'
 import { DeepSeekChat, type DeepSeekChatInjected } from './DeepSeekChat'
 import { observePortalHost } from './portal-host'
+import { formatConversationTime } from './recent-menu-time'
 import css from './RecentMenu.module.css'
 
 const COLLAPSED_LIMIT = 5
@@ -65,11 +76,92 @@ function useWorkspacePortalHost(enabled: boolean): HTMLElement | null {
   return enabled ? target : null
 }
 
+function RecentConversationRow({
+  active,
+  item,
+  now,
+  pending,
+  onDelete,
+  onOpen,
+  onRename,
+}: {
+  active: boolean
+  item: ConversationSummary
+  now: number
+  pending: boolean
+  onDelete: (item: ConversationSummary) => void
+  onOpen: (id: string) => void
+  onRename: (item: ConversationSummary) => void
+}) {
+  const [menuOpen, setMenuOpen] = useState(false)
+  return (
+    <div
+      className={`${css.item} ${menuOpen ? css.itemMenuOpen : ''}`}
+      data-conversation-id={item.id}
+    >
+      <button
+        type="button"
+        className={css.itemOpen}
+        title={item.title}
+        aria-current={active ? 'page' : undefined}
+        onClick={() => { onOpen(item.id) }}
+      >
+        <span className={css.itemTitle}>{item.title}</span>
+        <span className={css.itemTime} title={new Date(item.updatedAt).toLocaleString('zh-CN')}>
+          {formatConversationTime(item.updatedAt, now)}
+        </span>
+      </button>
+      <span className={css.itemActions}>
+        <Menu
+          open={menuOpen}
+          portal
+          closeOnPointerLeave
+          items={[
+            { id: 'rename', label: '重命名', icon: <IconEditOutline16 size={16} />, disabled: pending },
+            { id: 'delete', label: '删除对话', icon: <IconTrashOutline16 size={16} />, disabled: pending },
+          ]}
+          onClose={() => { setMenuOpen(false) }}
+          onSelect={id => {
+            setMenuOpen(false)
+            if (id === 'rename') onRename(item)
+            if (id === 'delete') onDelete(item)
+          }}
+          anchor={(
+            <button
+              type="button"
+              className={css.itemActionButton}
+              aria-label={`对话“${item.title}”的操作`}
+              aria-expanded={menuOpen}
+              onClick={event => {
+                event.stopPropagation()
+                setMenuOpen(value => !value)
+              }}
+            >
+              <IconEllipsisOutline16 size={16} />
+            </button>
+          )}
+        />
+      </span>
+    </div>
+  )
+}
+
 function RecentMenu({ wide, controller }: RecentMenuProps) {
   const snapshot = useSyncExternalStore(controller.subscribe, controller.getSnapshot)
   const [expanded, setExpanded] = useState(false)
   const [query, setQuery] = useState('')
   const [searchExpanded, setSearchExpanded] = useState(false)
+  const [now, setNow] = useState(() => Date.now())
+  const [renameTarget, setRenameTarget] = useState<ConversationSummary | null>(null)
+  const [renameValue, setRenameValue] = useState('')
+  const [renamePending, setRenamePending] = useState(false)
+  const [renameError, setRenameError] = useState<string | undefined>()
+  const [deleteTarget, setDeleteTarget] = useState<ConversationSummary | null>(null)
+  const [deletePending, setDeletePending] = useState(false)
+  const [deleteError, setDeleteError] = useState<string | undefined>()
+  const list = useRef<HTMLDivElement | null>(null)
+  const rowPositions = useRef(new Map<string, number>())
+  const previousFirstConversation = useRef<string | undefined>()
   const searchRoot = useRef<HTMLDivElement | null>(null)
   const searchInput = useRef<HTMLInputElement | null>(null)
   const target = useWorkspacePortalHost(wide)
@@ -78,10 +170,65 @@ function RecentMenu({ wide, controller }: RecentMenuProps) {
     ? snapshot.conversations
     : snapshot.conversations.filter(item => item.title.toLocaleLowerCase().includes(normalizedQuery)),
   [normalizedQuery, snapshot.conversations])
+  const remainingCount = Math.max(0, filteredItems.length - COLLAPSED_LIMIT)
+  const visibleItems = useMemo(() => (
+    expanded ? filteredItems : filteredItems.slice(0, COLLAPSED_LIMIT)
+  ), [expanded, filteredItems])
+  const firstVisibleConversation = visibleItems[0]
 
   useEffect(() => {
     if (searchExpanded) searchInput.current?.focus({ preventScroll: true })
   }, [searchExpanded])
+
+  useEffect(() => {
+    const timer = window.setInterval(() => { setNow(Date.now()) }, 60_000)
+    return () => { window.clearInterval(timer) }
+  }, [])
+
+  useLayoutEffect(() => {
+    const root = list.current
+    if (root === null) return
+    const rows = Array.from(root.querySelectorAll<HTMLElement>('[data-conversation-id]'))
+    for (const row of rows) row.getAnimations().forEach(animation => { animation.cancel() })
+    const nextPositions = new Map<string, number>()
+    const rootTop = root.getBoundingClientRect().top
+    for (const row of rows) {
+      const conversationId = row.dataset.conversationId
+      if (conversationId !== undefined) {
+        nextPositions.set(conversationId, row.getBoundingClientRect().top - rootTop)
+      }
+    }
+    const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    if (!reduceMotion && rowPositions.current.size > 0) {
+      for (const row of rows) {
+        const conversationId = row.dataset.conversationId
+        const previousTop = conversationId === undefined
+          ? undefined
+          : rowPositions.current.get(conversationId)
+        const currentTop = conversationId === undefined
+          ? undefined
+          : nextPositions.get(conversationId)
+        if (previousTop === undefined || currentTop === undefined) continue
+        const offset = previousTop - currentTop
+        if (Math.abs(offset) < 0.5) continue
+        row.animate(
+          [{ transform: `translateY(${offset}px)` }, { transform: 'translateY(0)' }],
+          { duration: 260, easing: 'cubic-bezier(0.2, 0, 0, 1)' },
+        )
+      }
+    }
+    rowPositions.current = nextPositions
+
+    if (firstVisibleConversation === undefined) return
+    const key = `${firstVisibleConversation.id}:${firstVisibleConversation.updatedAt}:${firstVisibleConversation.title}`
+    const previous = previousFirstConversation.current
+    previousFirstConversation.current = key
+    if (previous === undefined || previous === key) return
+    root.firstElementChild?.scrollIntoView({
+      behavior: reduceMotion ? 'auto' : 'smooth',
+      block: 'nearest',
+    })
+  }, [firstVisibleConversation, target, visibleItems])
 
   useEffect(() => {
     if (!searchExpanded) return
@@ -94,15 +241,62 @@ function RecentMenu({ wide, controller }: RecentMenuProps) {
   }, [normalizedQuery, searchExpanded])
 
   if (target === null) return null
-  const remainingCount = Math.max(0, filteredItems.length - COLLAPSED_LIMIT)
-  const visibleItems = expanded ? filteredItems : filteredItems.slice(0, COLLAPSED_LIMIT)
   const closeSearch = (): void => {
     setQuery('')
     setSearchExpanded(false)
   }
+  const openRename = (item: ConversationSummary): void => {
+    setRenameTarget(item)
+    setRenameValue(item.title)
+    setRenameError(undefined)
+  }
+  const closeRename = (): void => {
+    if (renamePending) return
+    setRenameTarget(null)
+    setRenameError(undefined)
+  }
+  const confirmRename = async (): Promise<void> => {
+    const targetItem = renameTarget
+    const normalized = renameValue.trim()
+    if (targetItem === null || normalized === '' || renamePending) return
+    setRenamePending(true)
+    setRenameError(undefined)
+    try {
+      await controller.renameConversation(targetItem.id, normalized)
+      setRenameTarget(null)
+    } catch (error) {
+      setRenameError(errorMessage(error))
+    } finally {
+      setRenamePending(false)
+    }
+  }
+  const openDelete = (item: ConversationSummary): void => {
+    setDeleteTarget(item)
+    setDeleteError(undefined)
+  }
+  const closeDelete = (): void => {
+    if (deletePending) return
+    setDeleteTarget(null)
+    setDeleteError(undefined)
+  }
+  const confirmDelete = async (): Promise<void> => {
+    const targetItem = deleteTarget
+    if (targetItem === null || deletePending) return
+    setDeletePending(true)
+    setDeleteError(undefined)
+    try {
+      await controller.deleteConversation(targetItem.id)
+      setDeleteTarget(null)
+    } catch (error) {
+      setDeleteError(errorMessage(error))
+    } finally {
+      setDeletePending(false)
+    }
+  }
 
   return createPortal((
-    <section className={css.menu} aria-labelledby="deepseek-desktop-recent-title">
+    <>
+      <section className={css.menu} aria-labelledby="deepseek-desktop-recent-title">
       <div className={css.sectionHeader}>
         <h2
           id="deepseek-desktop-recent-title"
@@ -168,7 +362,7 @@ function RecentMenu({ wide, controller }: RecentMenuProps) {
           </Tooltip>
         </div>
       </div>
-      <div className={css.list}>
+      <div ref={list} className={css.list}>
         {snapshot.auth.state === 'checking' && <div className={css.empty}>正在同步…</div>}
         {snapshot.auth.state === 'signed-out' && (
           <button type="button" className={css.accountAction} onClick={() => { void controller.openLogin() }}>
@@ -183,16 +377,16 @@ function RecentMenu({ wide, controller }: RecentMenuProps) {
           </button>
         )}
         {snapshot.auth.state === 'signed-in' && snapshot.listPhase === 'ready' && visibleItems.map(item => (
-          <button
+          <RecentConversationRow
             key={item.id}
-            type="button"
-            className={css.item}
-            title={item.title}
-            aria-current={snapshot.mode === 'chat' && snapshot.activeConversationId === item.id ? 'page' : undefined}
-            onClick={() => { controller.activate(item.id) }}
-          >
-            {item.title}
-          </button>
+            active={snapshot.mode === 'chat' && snapshot.activeConversationId === item.id}
+            item={item}
+            now={now}
+            pending={snapshot.activeConversationId === item.id && snapshot.sendPending}
+            onDelete={openDelete}
+            onOpen={id => { controller.activate(id) }}
+            onRename={openRename}
+          />
         ))}
         {snapshot.auth.state === 'signed-in'
           && snapshot.listPhase === 'ready'
@@ -220,7 +414,67 @@ function RecentMenu({ wide, controller }: RecentMenuProps) {
           加载更多
         </button>
       )}
-    </section>
+      </section>
+      <Modal
+        open={renameTarget !== null}
+        title="重命名对话"
+        closeLabel="关闭"
+        onClose={closeRename}
+        footer={(
+          <>
+            <Button variant="outline" disabled={renamePending} onClick={closeRename}>取消</Button>
+            <Button
+              variant="primary"
+              disabled={renamePending || renameValue.trim() === ''}
+              onClick={() => { void confirmRename() }}
+            >
+              重命名
+            </Button>
+          </>
+        )}
+      >
+        <input
+          className={css.renameInput}
+          value={renameValue}
+          maxLength={200}
+          aria-label="对话名称"
+          autoFocus
+          disabled={renamePending}
+          onFocus={event => { event.currentTarget.select() }}
+          onChange={event => { setRenameValue(event.target.value); setRenameError(undefined) }}
+          onKeyDown={event => {
+            if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
+              event.preventDefault()
+              void confirmRename()
+            }
+          }}
+        />
+        {renameError !== undefined && <div className={css.mutationError} role="alert">{renameError}</div>}
+      </Modal>
+      <Modal
+        open={deleteTarget !== null}
+        title="删除对话"
+        closeLabel="关闭"
+        {...deleteTarget === null
+          ? {}
+          : { description: `确定删除“${deleteTarget.title}”吗？该对话也会从 DeepSeek 网页账号中删除，且无法撤销。` }}
+        onClose={closeDelete}
+        footer={(
+          <>
+            <Button variant="outline" disabled={deletePending} onClick={closeDelete}>取消</Button>
+            <Button
+              variant="outline"
+              disabled={deletePending}
+              onClick={() => { void confirmDelete() }}
+            >
+              删除对话
+            </Button>
+          </>
+        )}
+      >
+        {deleteError !== undefined && <div className={css.mutationError} role="alert">{deleteError}</div>}
+      </Modal>
+    </>
   ), target)
 }
 

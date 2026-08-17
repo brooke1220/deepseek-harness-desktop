@@ -165,6 +165,26 @@
   background: var(--dsw-alias-interactive-bg-hover, #f1f2f3);
 }
 
+.itemActionButton {
+  display: inline-flex;
+  width: 16px;
+  height: 16px;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary, #81858c);
+  cursor: pointer;
+}
+
+.itemActionButton:hover {
+  background: transparent;
+  color: var(--dsw-alias-label-primary, #34373d);
+}
+
 .search {
   flex: none;
   display: flex;
@@ -246,24 +266,70 @@
 }
 
 .item {
-  display: block;
+  display: flex;
+  align-items: center;
   width: 100%;
   height: 32px;
   margin: 0;
-  padding: 5px 4px;
+  padding: 0 4px;
+  overflow: hidden;
+  box-sizing: border-box;
+  border-radius: 7px;
+  background: transparent;
+  color: inherit;
+}
+
+.itemOpen {
+  display: flex;
+  min-width: 0;
+  height: 100%;
+  flex: 1;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
   overflow: hidden;
   border: 0;
-  border-radius: 7px;
   appearance: none;
   background: transparent;
   color: inherit;
+  cursor: pointer;
   font: inherit;
+  text-align: left;
+}
+
+.itemTitle {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
   font-size: 14px;
   line-height: 22px;
-  text-align: left;
   text-overflow: ellipsis;
   white-space: nowrap;
-  cursor: pointer;
+}
+
+.itemTime {
+  flex: none;
+  color: var(--dsw-alias-label-tertiary, #81858c);
+  font-size: 12px;
+  line-height: 20px;
+  white-space: nowrap;
+}
+
+.itemActions {
+  display: none;
+  height: 16px;
+  flex: none;
+  align-items: center;
+}
+
+.item:hover .itemActions,
+.itemMenuOpen .itemActions {
+  display: inline-flex;
+}
+
+.item:hover .itemTime,
+.itemMenuOpen .itemTime {
+  display: none;
 }
 
 .accountAction {
@@ -289,8 +355,36 @@
 }
 
 .item:hover,
-.item[aria-current='page'] {
+.itemMenuOpen,
+.item:has(.itemOpen[aria-current='page']) {
   background: var(--dsw-alias-interactive-bg-hover, #f1f2f3);
+}
+
+.renameInput {
+  width: 100%;
+  height: 36px;
+  padding: 7px 10px;
+  box-sizing: border-box;
+  border: 1px solid var(--dsw-alias-border-l2, #dfe1e5);
+  border-radius: 6px;
+  outline: none;
+  background: var(--dsw-alias-button-elevated-fill, #fff);
+  color: var(--dsw-alias-label-primary, #34373d);
+  font: inherit;
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.renameInput:focus {
+  border-color: var(--dsw-alias-brand-primary, #4d6bfe);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--dsw-alias-brand-primary, #4d6bfe) 18%, transparent);
+}
+
+.mutationError {
+  margin-top: 8px;
+  color: var(--dsw-alias-state-error-primary, #d73535);
+  font-size: 12px;
+  line-height: 18px;
 }
 
 .overflow {
@@ -326,7 +420,8 @@
 .iconButton:focus-visible,
 .searchButton:focus-visible,
 .clearButton:focus-visible,
-.item:focus-visible,
+.itemActionButton:focus-visible,
+.itemOpen:focus-visible,
 .overflow:focus-visible {
   outline: 2px solid var(--dsw-alias-focus-ring, #4d6bfe);
   outline-offset: -2px;

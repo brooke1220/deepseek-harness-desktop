@@ -11,7 +11,7 @@ import type {
 export const DEEPSEEK_CHAT_ORIGIN = 'https://chat.deepseek.com'
 export const DEEPSEEK_SIGN_IN_URL = `${DEEPSEEK_CHAT_ORIGIN}/sign_in`
 export const DEEPSEEK_API_BASE = `${DEEPSEEK_CHAT_ORIGIN}/api/v0`
-export const DEEPSEEK_PROTOCOL_REVISION = 'web-v0-2026-08-17.4'
+export const DEEPSEEK_PROTOCOL_REVISION = 'web-v0-2026-08-17.7'
 
 export class DeepSeekAuthError extends Error {}
 export class DeepSeekRateLimitError extends Error {}
@@ -135,6 +135,68 @@ function source(value: unknown): ChatSource {
   }
 }
 
+interface ParsedMessageFragments {
+  content?: string | undefined
+  reasoning?: string | undefined
+  reasoningDurationSeconds?: number | undefined
+}
+
+function messageFragments(
+  value: unknown,
+  index: number,
+  role: 'user' | 'assistant',
+): ParsedMessageFragments {
+  if (value === undefined) return {}
+  if (!Array.isArray(value)) {
+    throw new DeepSeekProtocolError(
+      `message[${index}].fragments is not an array (${DEEPSEEK_PROTOCOL_REVISION})`,
+    )
+  }
+  const content: string[] = []
+  const reasoning: string[] = []
+  let reasoningDurationSeconds: number | undefined
+  value.forEach((candidate, fragmentIndex) => {
+    const fragment = record(candidate, `message[${index}].fragments[${fragmentIndex}]`)
+    const type = string(
+      fragment.type,
+      `message[${index}].fragments[${fragmentIndex}].type`,
+    )
+    const text = string(
+      fragment.content,
+      `message[${index}].fragments[${fragmentIndex}].content`,
+    )
+    if (type === 'TIP') return
+    if (type === 'REQUEST' && role === 'user') {
+      content.push(text)
+      return
+    }
+    if ((type === 'RESPONSE' || type === 'TEMPLATE_RESPONSE') && role === 'assistant') {
+      content.push(text)
+      return
+    }
+    if (type === 'THINK' && role === 'assistant') {
+      reasoning.push(text)
+      if (fragment.elapsed_secs !== undefined) {
+        reasoningDurationSeconds = number(
+          fragment.elapsed_secs,
+          `message[${index}].fragments[${fragmentIndex}].elapsed_secs`,
+        )
+      }
+      return
+    }
+    throw new DeepSeekProtocolError(
+      `message[${index}] has unsupported ${JSON.stringify(type)} fragment (${DEEPSEEK_PROTOCOL_REVISION})`,
+    )
+  })
+  const joinedContent = content.join('')
+  const joinedReasoning = reasoning.join('')
+  return {
+    ...(joinedContent === '' ? {} : { content: joinedContent }),
+    ...(joinedReasoning === '' ? {} : { reasoning: joinedReasoning }),
+    ...(reasoningDurationSeconds === undefined ? {} : { reasoningDurationSeconds }),
+  }
+}
+
 function message(value: unknown, index: number): { detail: ChatMessage; wireId: WireMessageId } {
   const item = record(value, `message[${index}]`)
   const rawRole = string(item.role, `message[${index}].role`)
@@ -147,15 +209,24 @@ function message(value: unknown, index: number): { detail: ChatMessage; wireId: 
   const sourcesValue = item.search_results ?? item.sources
   const sources = Array.isArray(sourcesValue) ? sourcesValue.map(source) : undefined
   const wireId = messageId(item.message_id ?? item.id, `message[${index}].message_id`)
+  const fragments = messageFragments(item.fragments, index, role)
+  const content = optionalString(item.content) ?? fragments.content ?? ''
+  const reasoning = optionalString(item.thinking_content) ?? fragments.reasoning
+  if (role === 'user' && content === '') {
+    throw new DeepSeekProtocolError(
+      `message[${index}] user content is missing (${DEEPSEEK_PROTOCOL_REVISION})`,
+    )
+  }
   return {
     wireId,
     detail: {
       id: String(wireId),
       role,
-      content: optionalString(item.content) ?? '',
-      ...(optionalString(item.thinking_content) === undefined
+      content,
+      ...(reasoning === undefined ? {} : { reasoning }),
+      ...(fragments.reasoningDurationSeconds === undefined
         ? {}
-        : { reasoning: optionalString(item.thinking_content) }),
+        : { reasoningDurationSeconds: fragments.reasoningDurationSeconds }),
       ...(sources === undefined || sources.length === 0 ? {} : { sources }),
       status: 'complete',
     },

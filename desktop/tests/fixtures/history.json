@@ -11,18 +11,53 @@
         {
           "message_id": 1001,
           "role": "USER",
-          "content": "[fixture user text]"
+          "fragments": [
+            {
+              "id": "fragment_user",
+              "type": "REQUEST",
+              "content": "[fixture user text]"
+            }
+          ]
         },
         {
           "message_id": 1002,
           "role": "ASSISTANT",
-          "content": "[fixture assistant text]",
-          "thinking_content": "[fixture reasoning]",
+          "fragments": [
+            {
+              "id": "fragment_think",
+              "type": "THINK",
+              "content": "[fixture reasoning]",
+              "elapsed_secs": 13
+            },
+            {
+              "id": "fragment_response",
+              "type": "RESPONSE",
+              "content": "[fixture assistant text]"
+            },
+            {
+              "id": "fragment_tip",
+              "type": "TIP",
+              "content": "[fixture warning]",
+              "style": "WARNING",
+              "hide_on_wip": true
+            }
+          ],
           "search_results": [
             {
               "title": "Fixture source",
               "url": "https://example.test/source",
               "snippet": "Fixture snippet"
+            }
+          ]
+        },
+        {
+          "message_id": 1003,
+          "role": "ASSISTANT",
+          "fragments": [
+            {
+              "id": "fragment_template_response",
+              "type": "TEMPLATE_RESPONSE",
+              "content": "[fixture template response]"
             }
           ]
         }

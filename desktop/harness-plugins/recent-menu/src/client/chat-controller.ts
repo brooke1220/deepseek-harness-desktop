@@ -5,6 +5,7 @@ import type {
   ChatOptions,
   ChatStreamEvent,
   ConversationDetail,
+  ConversationMode,
   ConversationSummary,
   DeepSeekChatBridge,
   DesktopChatEvent,
@@ -30,6 +31,7 @@ export interface ChatControllerSnapshot {
   conversation?: ConversationDetail | undefined
   conversationPhase: 'idle' | 'loading' | 'ready' | 'error'
   conversationError?: string | undefined
+  conversationMode: ConversationMode
   draft: string
   options: ChatOptions
   activeRequestId?: string | undefined
@@ -48,12 +50,13 @@ const EMPTY_SNAPSHOT: ChatControllerSnapshot = {
   listPhase: 'pending',
   mode: 'project',
   conversationPhase: 'idle',
+  conversationMode: 'quick',
   draft: '',
-  options: { thinkingEnabled: false, searchEnabled: false },
+  options: { thinkingEnabled: false, searchEnabled: true },
   sendPending: false,
 }
 
-function errorMessage(error: unknown): string {
+export function errorMessage(error: unknown): string {
   if (!(error instanceof Error)) return String(error)
   return error.message.replace(/^Error invoking remote method '[^']+': Error: /, '')
 }
@@ -160,6 +163,7 @@ export class DesktopChatController {
       conversation: cached,
       conversationPhase: conversationId === undefined || cached !== undefined ? 'ready' : 'loading',
       conversationError: undefined,
+      conversationMode: 'quick',
       draft: this.drafts.get(key) ?? '',
       sendPending: this.pendingSends.has(key),
       ...this.requestFields(conversationId),
@@ -219,6 +223,13 @@ export class DesktopChatController {
 
   public setOptions(options: ChatOptions): void {
     this.patch({ options: { ...options } })
+  }
+
+  public setConversationMode(conversationMode: ConversationMode): void {
+    if ((this.snapshot.conversation?.messages.length ?? 0) > 0
+      || this.snapshot.activeRequestId !== undefined
+      || this.snapshot.sendPending) return
+    this.patch({ conversationMode })
   }
 
   public async send(): Promise<void> {
@@ -305,57 +316,78 @@ export class DesktopChatController {
 
   public async rename(title: string): Promise<void> {
     const conversationId = this.snapshot.activeConversationId
-    const normalized = title.trim()
-    if (conversationId === undefined || normalized === '') return
-    const accountRevision = this.accountRevision
+    if (conversationId === undefined) return
     try {
-      await this.bridge.renameConversation(conversationId, normalized)
-      if (accountRevision !== this.accountRevision) return
-      const detail = this.details.get(conversationId)
-      const renamed = detail === undefined ? undefined : { ...detail, title: normalized }
-      if (renamed !== undefined) this.details.set(conversationId, renamed)
-      this.patch({
-        conversations: this.snapshot.conversations.map(item => (
-          item.id === conversationId ? { ...item, title: normalized } : item
-        )),
-        ...(renamed !== undefined
-          && this.snapshot.mode === 'chat'
-          && this.snapshot.activeConversationId === conversationId
-          ? { conversation: renamed }
-          : {}),
-      })
+      await this.renameConversation(conversationId, title)
     } catch (error) {
-      if (accountRevision === this.accountRevision
-        && this.snapshot.activeConversationId === conversationId) {
+      if (this.snapshot.activeConversationId === conversationId) {
         this.patch({ conversationError: errorMessage(error) })
       }
     }
   }
 
+  public async renameConversation(conversationId: string, title: string): Promise<void> {
+    const normalized = title.trim()
+    if (normalized === '') throw new Error('对话名称不能为空')
+    const accountRevision = this.accountRevision
+    const updatedAt = await this.bridge.renameConversation(conversationId, normalized)
+    if (accountRevision !== this.accountRevision) return
+    this.applyConversationRename(conversationId, normalized, updatedAt)
+  }
+
+  private applyConversationRename(conversationId: string, title: string, updatedAt: number): void {
+    const detail = this.details.get(conversationId)
+    const detailChanged = detail !== undefined && detail.title !== title
+    const renamed = detailChanged ? { ...detail, title } : detail
+    if (renamed !== undefined) this.details.set(conversationId, renamed)
+    const currentSummary = this.snapshot.conversations.find(item => item.id === conversationId)
+    const conversationsChanged = this.snapshot.conversations[0]?.id !== conversationId
+      || currentSummary?.title !== title
+      || currentSummary?.updatedAt !== updatedAt
+    if (!conversationsChanged && !detailChanged) return
+    this.patch({
+      ...(conversationsChanged ? {
+        conversations: [
+          { id: conversationId, title, updatedAt },
+          ...this.snapshot.conversations.filter(item => item.id !== conversationId),
+        ],
+      } : {}),
+      ...(detailChanged
+        && this.snapshot.mode === 'chat'
+        && this.snapshot.activeConversationId === conversationId
+        ? { conversation: renamed }
+        : {}),
+    })
+  }
+
   public async deleteActive(): Promise<void> {
     const conversationId = this.snapshot.activeConversationId
     if (conversationId === undefined || this.pendingSends.has(conversationId)) return
-    const accountRevision = this.accountRevision
     try {
-      await this.bridge.deleteConversation(conversationId)
-      if (accountRevision !== this.accountRevision) return
-      this.details.delete(conversationId)
-      this.drafts.delete(conversationId)
-      this.requests.delete(conversationId)
-      this.failed.delete(conversationId)
-      this.recoveredGenerations.delete(conversationId)
-      this.pendingSends.delete(conversationId)
-      this.patch({
-        conversations: this.snapshot.conversations.filter(item => item.id !== conversationId),
-      })
-      if (this.snapshot.mode === 'chat' && this.snapshot.activeConversationId === conversationId) {
-        this.activate()
-      }
+      await this.deleteConversation(conversationId)
     } catch (error) {
-      if (accountRevision === this.accountRevision
-        && this.snapshot.activeConversationId === conversationId) {
+      if (this.snapshot.activeConversationId === conversationId) {
         this.patch({ conversationError: errorMessage(error) })
       }
+    }
+  }
+
+  public async deleteConversation(conversationId: string): Promise<void> {
+    if (this.pendingSends.has(conversationId)) throw new Error('对话正在生成，暂时无法删除')
+    const accountRevision = this.accountRevision
+    await this.bridge.deleteConversation(conversationId)
+    if (accountRevision !== this.accountRevision) return
+    this.details.delete(conversationId)
+    this.drafts.delete(conversationId)
+    this.requests.delete(conversationId)
+    this.failed.delete(conversationId)
+    this.recoveredGenerations.delete(conversationId)
+    this.pendingSends.delete(conversationId)
+    this.patch({
+      conversations: this.snapshot.conversations.filter(item => item.id !== conversationId),
+    })
+    if (this.snapshot.mode === 'chat' && this.snapshot.activeConversationId === conversationId) {
+      this.activate()
     }
   }
 
@@ -489,6 +521,10 @@ export class DesktopChatController {
     }
     if (event.type === 'conversations-changed') {
       if (this.snapshot.auth.state === 'signed-in') void this.refreshConversations()
+      return
+    }
+    if (event.type === 'conversation-renamed') {
+      this.applyConversationRename(event.conversationId, event.title, event.updatedAt)
       return
     }
 
@@ -738,6 +774,7 @@ export class DesktopChatController {
       conversation: undefined,
       conversationPhase: mode === 'chat' ? 'ready' : 'idle',
       conversationError: undefined,
+      conversationMode: 'quick',
       draft: '',
       activeRequestId: undefined,
       failedRequestId: undefined,

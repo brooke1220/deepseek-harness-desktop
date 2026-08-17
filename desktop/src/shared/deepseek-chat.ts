@@ -39,6 +39,7 @@ export interface ChatMessage {
   role: 'user' | 'assistant'
   content: string
   reasoning?: string | undefined
+  reasoningDurationSeconds?: number | undefined
   sources?: ChatSource[] | undefined
   status?: 'complete' | 'streaming' | 'stopped' | 'error' | undefined
   error?: string | undefined
@@ -54,6 +55,8 @@ export interface ChatOptions {
   thinkingEnabled: boolean
   searchEnabled: boolean
 }
+
+export type ConversationMode = 'quick' | 'expert' | 'vision'
 
 export interface ConversationPage {
   items: ConversationSummary[]
@@ -130,6 +133,7 @@ export type ChatStreamEvent = ChatStreamEventPayload & {
 
 export type DesktopChatEvent =
   | { type: 'auth-changed'; status: AuthStatus }
+  | { type: 'conversation-renamed'; conversationId: string; title: string; updatedAt: number }
   | { type: 'conversations-changed' }
   | { type: 'stream'; event: ChatStreamEvent }
 
@@ -143,7 +147,7 @@ export interface DeepSeekChatBridge {
   sendMessage: (request: SendMessageRequest) => Promise<SendMessageReceipt>
   stopGeneration: (requestId: string) => Promise<void>
   retryMessage: (requestId: string) => Promise<SendMessageReceipt>
-  renameConversation: (conversationId: string, title: string) => Promise<void>
+  renameConversation: (conversationId: string, title: string) => Promise<number>
   deleteConversation: (conversationId: string) => Promise<void>
   getRuntimeState: () => Promise<DesktopChatRuntimeState>
   getUiState: () => Promise<DesktopChatUiState>

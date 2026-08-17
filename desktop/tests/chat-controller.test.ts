@@ -126,7 +126,10 @@ function createBridgeHarness(): BridgeHarness {
       calls.retry.push(requestId)
       return await retry(requestId)
     },
-    renameConversation: async (conversationId, title) => { await rename(conversationId, title) },
+    renameConversation: async (conversationId, title) => {
+      await rename(conversationId, title)
+      return Date.now()
+    },
     deleteConversation: async conversationId => { await remove(conversationId) },
     getRuntimeState: async () => runtime,
     getUiState: async () => uiState,
@@ -186,6 +189,9 @@ test('controller enters a lazy local draft and restores project mode without cre
   assert.equal(controller.getSnapshot().mode, 'chat')
   assert.equal(controller.getSnapshot().activeConversationId, undefined)
   assert.deepEqual(controller.getSnapshot().conversation?.messages, [])
+  assert.equal(controller.getSnapshot().conversationMode, 'quick')
+  controller.setConversationMode('expert')
+  assert.equal(controller.getSnapshot().conversationMode, 'expert')
   assert.equal(harness.calls.send.length, 0)
 
   controller.deactivate()
@@ -414,6 +420,68 @@ test('controller does not let stale rename or delete completions replace a newer
   await deleting
   assert.equal(controller.getSnapshot().activeConversationId, 'session_b')
   assert.equal(controller.getSnapshot().conversation?.title, 'B')
+  controller.dispose()
+})
+
+test('controller renames and deletes a conversation without selecting it', async () => {
+  const harness = createBridgeHarness()
+  harness.setPage({
+    items: [
+      { id: 'session_a', title: 'A', updatedAt: 2 },
+      { id: 'session_b', title: 'B', updatedAt: 1 },
+    ],
+  })
+  const renamed: Array<[string, string]> = []
+  const deleted: string[] = []
+  harness.setRename(async (conversationId, title) => { renamed.push([conversationId, title]) })
+  harness.setDelete(async conversationId => { deleted.push(conversationId) })
+  const controller = new DesktopChatController(harness.bridge, () => {})
+  controller.initialize()
+  await settle()
+
+  await controller.renameConversation('session_b', '  B renamed  ')
+  assert.deepEqual(renamed, [['session_b', 'B renamed']])
+  assert.equal(controller.getSnapshot().conversations.find(item => item.id === 'session_b')?.title, 'B renamed')
+  assert.equal(controller.getSnapshot().mode, 'project')
+
+  await controller.deleteConversation('session_b')
+  assert.deepEqual(deleted, ['session_b'])
+  assert.equal(controller.getSnapshot().conversations.some(item => item.id === 'session_b'), false)
+  assert.equal(controller.getSnapshot().mode, 'project')
+  controller.dispose()
+})
+
+test('controller applies rename events without reloading the conversation list', async () => {
+  const harness = createBridgeHarness()
+  harness.setPage({
+    items: [
+      { id: 'session_a', title: 'A', updatedAt: 3 },
+      { id: 'session_1', title: 'Fixture initial title', updatedAt: 2 },
+      { id: 'session_b', title: 'B', updatedAt: 1 },
+    ],
+  })
+  const controller = new DesktopChatController(harness.bridge, () => {})
+  controller.initialize()
+  await settle()
+  controller.activate('session_1')
+  await settle()
+
+  harness.emit({
+    type: 'conversation-renamed',
+    conversationId: 'session_1',
+    title: 'Fixture renamed title',
+    updatedAt: 2_000_000_000_000,
+  })
+
+  assert.equal(controller.getSnapshot().listPhase, 'ready')
+  assert.deepEqual(controller.getSnapshot().conversations.map(item => item.id), [
+    'session_1',
+    'session_a',
+    'session_b',
+  ])
+  assert.equal(controller.getSnapshot().conversations[0]?.title, 'Fixture renamed title')
+  assert.equal(controller.getSnapshot().conversations[0]?.updatedAt, 2_000_000_000_000)
+  assert.equal(controller.getSnapshot().conversation?.title, 'Fixture renamed title')
   controller.dispose()
 })
 

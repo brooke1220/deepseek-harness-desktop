@@ -197,10 +197,12 @@ export class DeepSeekChatService {
     return created
   }
 
-  public async renameConversation(conversationId: string, title: string): Promise<void> {
+  public async renameConversation(conversationId: string, title: string): Promise<number> {
     await this.requireSignedIn()
     await this.runRequest(() => this.adapter.renameConversation(conversationId, title))
-    this.options.publish({ type: 'conversations-changed' })
+    const updatedAt = Date.now()
+    this.options.publish({ type: 'conversation-renamed', conversationId, title, updatedAt })
+    return updatedAt
   }
 
   public async deleteConversation(conversationId: string): Promise<void> {

@@ -6,12 +6,17 @@ import {
   useState,
   useSyncExternalStore,
 } from 'react'
-import type { ChatMessage, ChatSource } from '../../../../src/shared/deepseek-chat'
+import type {
+  ChatMessage,
+  ChatSource,
+  ConversationMode,
+} from '../../../../src/shared/deepseek-chat'
 import {
   Button,
   FishLogo,
   IconAgentPresetOutline16,
   IconBrowseOutline16,
+  IconChevronDownOutline14,
   IconEditOutline16,
   IconEllipsisOutline16,
   IconGlobeOutline14,
@@ -28,7 +33,7 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
-import type { ChatControllerSnapshot, DesktopChatController } from './chat-controller'
+import { errorMessage, type ChatControllerSnapshot, type DesktopChatController } from './chat-controller'
 import css from './DeepSeekChat.module.css'
 
 export interface DeepSeekChatInjected {
@@ -36,6 +41,36 @@ export interface DeepSeekChatInjected {
 }
 
 export type DeepSeekChatProps = PropsRuntime<'conversation'> & DeepSeekChatInjected
+
+interface ConversationModeDefinition {
+  id: ConversationMode
+  label: string
+  available: boolean
+}
+
+const CONVERSATION_MODES = [
+  { id: 'quick', label: '快速模式', available: true },
+  { id: 'expert', label: '专家模式', available: false },
+  { id: 'vision', label: '识图模式', available: false },
+] as const satisfies readonly ConversationModeDefinition[]
+
+function conversationModeDefinition(mode: ConversationMode): ConversationModeDefinition {
+  return CONVERSATION_MODES.find(candidate => candidate.id === mode) ?? CONVERSATION_MODES[0]
+}
+
+function ConversationModeIcon({ mode, size = 15 }: { mode: ConversationMode; size?: number | undefined }) {
+  if (mode === 'quick') {
+    return (
+      <span
+        className={css.quickModeIcon}
+        style={{ width: size * 0.6, height: size * 0.87 }}
+        aria-hidden="true"
+      />
+    )
+  }
+  if (mode === 'expert') return <IconAgentPresetOutline16 size={size} />
+  return <IconBrowseOutline16 size={size} />
+}
 
 function safeSourceUrl(source: ChatSource): string | undefined {
   try {
@@ -61,9 +96,22 @@ function Reasoning({ message }: { message: ChatMessage }) {
     >
       <summary>
         <IconThinkOutline14 size={14} />
-        {running ? '思考中' : '思考过程'}
+        <span>
+          {running
+            ? '思考中'
+            : `已思考${message.reasoningDurationSeconds === undefined
+              ? ''
+              : `（用时 ${Math.round(message.reasoningDurationSeconds)} 秒）`}`}
+        </span>
+        <IconChevronDownOutline14 className={css.reasoningChevron} size={14} />
       </summary>
-      <div className={css.reasoningBody}>{message.reasoning}</div>
+      <div className={css.reasoningBody}>
+        <MarkdownText
+          text={message.reasoning}
+          streaming={running}
+          codeLabels={{ copyLabel: '复制', copiedLabel: '已复制' }}
+        />
+      </div>
     </details>
   )
 }
@@ -131,14 +179,13 @@ function SignedOut({ controller, message }: { controller: DesktopChatController;
 
 interface ComposerProps {
   controller: DesktopChatController
-  hero?: boolean | undefined
   snapshot: ChatControllerSnapshot
   textarea: RefObject<HTMLTextAreaElement>
 }
 
-function Composer({ controller, hero = false, snapshot, textarea }: ComposerProps) {
+function Composer({ controller, snapshot, textarea }: ComposerProps) {
   return (
-    <div className={`${css.composer} ${hero ? css.heroComposer : ''}`}>
+    <div className={css.composer}>
       <textarea
         ref={textarea}
         rows={1}
@@ -185,17 +232,15 @@ function Composer({ controller, hero = false, snapshot, textarea }: ComposerProp
           </Tooltip>
         </div>
         <div className={css.trailingActions}>
-          {hero && (
-            <button
-              type="button"
-              className={css.attachmentButton}
-              aria-label="附件（暂不可用）"
-              title="暂不支持附件"
-              disabled
-            >
-              <IconPaperclipOutline16 size={17} />
-            </button>
-          )}
+          <button
+            type="button"
+            className={css.attachmentButton}
+            aria-label="附件（暂不可用）"
+            title="暂不支持附件"
+            disabled
+          >
+            <IconPaperclipOutline16 size={17} />
+          </button>
           {snapshot.activeRequestId === undefined ? (
             <Tooltip label="发送" side="top" delayMs={400}>
               <button
@@ -232,44 +277,36 @@ function NewConversation({
   controller,
   snapshot,
   textarea,
-}: Omit<ComposerProps, 'hero'>) {
+}: ComposerProps) {
+  const currentConversationMode = conversationModeDefinition(snapshot.conversationMode)
   return (
     <div className={css.newConversation}>
       <section className={css.newConversationPanel} aria-labelledby="new-conversation-title">
         <h1 id="new-conversation-title" className={css.newConversationTitle}>
           <FishLogo size={31} />
-          <span>使用快速模式开始对话</span>
+          <span>使用{currentConversationMode.label}开始对话</span>
         </h1>
         <div className={css.conversationModes} role="group" aria-label="对话模式">
-          <button type="button" className={css.conversationMode} aria-pressed="true">
-            <span className={css.quickModeIcon} aria-hidden="true" />
-            快速模式
-          </button>
-          <button
-            type="button"
-            className={css.conversationMode}
-            aria-label="专家模式（暂不可用）"
-            title="暂不支持专家模式"
-            disabled
-          >
-            <IconAgentPresetOutline16 size={15} />
-            专家模式
-          </button>
-          <button
-            type="button"
-            className={css.conversationMode}
-            aria-label="识图模式（暂不可用）"
-            title="暂不支持识图模式"
-            disabled
-          >
-            <IconBrowseOutline16 size={15} />
-            识图模式
-          </button>
+          {CONVERSATION_MODES.map(mode => (
+            <button
+              key={mode.id}
+              type="button"
+              className={css.conversationMode}
+              aria-pressed={snapshot.conversationMode === mode.id}
+              aria-label={mode.available ? mode.label : `${mode.label}（暂不可用）`}
+              title={mode.available ? undefined : `暂不支持${mode.label}`}
+              disabled={!mode.available}
+              onClick={() => { controller.setConversationMode(mode.id) }}
+            >
+              <ConversationModeIcon mode={mode.id} />
+              {mode.label}
+            </button>
+          ))}
         </div>
         {snapshot.conversationError !== undefined && (
           <div className={css.heroError} role="alert">{snapshot.conversationError}</div>
         )}
-        <Composer controller={controller} snapshot={snapshot} textarea={textarea} hero />
+        <Composer controller={controller} snapshot={snapshot} textarea={textarea} />
       </section>
     </div>
   )
@@ -280,13 +317,16 @@ export function DeepSeekChat({ controller }: DeepSeekChatProps) {
   const scrollRoot = useRef<HTMLDivElement | null>(null)
   const textarea = useRef<HTMLTextAreaElement | null>(null)
   const [menuOpen, setMenuOpen] = useState(false)
-  const [renaming, setRenaming] = useState(false)
+  const [renameOpen, setRenameOpen] = useState(false)
   const [renameValue, setRenameValue] = useState('')
+  const [renamePending, setRenamePending] = useState(false)
+  const [renameError, setRenameError] = useState<string | undefined>()
   const [deleteOpen, setDeleteOpen] = useState(false)
   const conversation = snapshot.conversation
 
   useEffect(() => {
-    setRenaming(false)
+    setRenameOpen(false)
+    setRenameError(undefined)
     setRenameValue(conversation?.title ?? '')
   }, [snapshot.activeConversationId, conversation?.title])
 
@@ -296,6 +336,17 @@ export function DeepSeekChat({ controller }: DeepSeekChatProps) {
     input.style.height = '0px'
     input.style.height = `${Math.min(input.scrollHeight, 180)}px`
   }, [snapshot.draft])
+
+  useEffect(() => {
+    const input = textarea.current
+    if (snapshot.auth.state !== 'signed-in' || input === null || input.disabled) return
+    input.focus({ preventScroll: true })
+  }, [
+    snapshot.activeConversationId,
+    snapshot.auth.state,
+    snapshot.conversationPhase,
+    snapshot.sendPending,
+  ])
 
   useEffect(() => {
     const root = scrollRoot.current
@@ -319,38 +370,39 @@ export function DeepSeekChat({ controller }: DeepSeekChatProps) {
   }
 
   const title = conversation?.title ?? '新对话'
+  const currentConversationMode = conversationModeDefinition(snapshot.conversationMode)
   const hasRemoteConversation = snapshot.activeConversationId !== undefined
   const isNewConversation = snapshot.conversationPhase === 'ready'
     && (conversation?.messages.length ?? 0) === 0
-  const submitRename = (): void => {
+  const closeRename = (): void => {
+    if (renamePending) return
+    setRenameOpen(false)
+    setRenameError(undefined)
+  }
+  const submitRename = async (): Promise<void> => {
+    const conversationId = snapshot.activeConversationId
     const normalized = renameValue.trim()
-    if (normalized === '') return
-    void controller.rename(normalized)
-    setRenaming(false)
+    if (conversationId === undefined || normalized === '' || renamePending) return
+    setRenamePending(true)
+    setRenameError(undefined)
+    try {
+      await controller.renameConversation(conversationId, normalized)
+      setRenameOpen(false)
+    } catch (error) {
+      setRenameError(errorMessage(error))
+    } finally {
+      setRenamePending(false)
+    }
   }
 
   return (
     <main className={css.root}>
       {!isNewConversation && <header className={css.header}>
         <div className={css.titleArea}>
-          {renaming ? (
-            <input
-              className={css.titleInput}
-              value={renameValue}
-              autoFocus
-              maxLength={200}
-              aria-label="对话标题"
-              onChange={event => { setRenameValue(event.target.value) }}
-              onBlur={submitRename}
-              onKeyDown={event => {
-                if (event.key === 'Enter') submitRename()
-                if (event.key === 'Escape') setRenaming(false)
-              }}
-            />
-          ) : <h1 title={title}>{title}</h1>}
+          <h1 title={title}>{title}</h1>
           <div className={css.currentConversationMode}>
-            <span className={css.quickModeIcon} aria-hidden="true" />
-            <span>快速模式</span>
+            <ConversationModeIcon mode={currentConversationMode.id} size={14} />
+            <span>{currentConversationMode.label}</span>
           </div>
         </div>
         <Menu
@@ -379,7 +431,11 @@ export function DeepSeekChat({ controller }: DeepSeekChatProps) {
           onClose={() => { setMenuOpen(false) }}
           onSelect={id => {
             setMenuOpen(false)
-            if (id === 'rename') setRenaming(true)
+            if (id === 'rename') {
+              setRenameValue(title)
+              setRenameError(undefined)
+              setRenameOpen(true)
+            }
             if (id === 'delete') setDeleteOpen(true)
             if (id === 'logout') void controller.logout()
           }}
@@ -443,7 +499,45 @@ export function DeepSeekChat({ controller }: DeepSeekChatProps) {
           <div className={css.inlineError} role="alert">{snapshot.conversationError}</div>
         )}
         <Composer controller={controller} snapshot={snapshot} textarea={textarea} />
+        <p className={css.composerDisclaimer}>内容由 AI 生成，请仔细鉴别</p>
       </div>}
+
+      <Modal
+        open={renameOpen}
+        title="重命名对话"
+        closeLabel="关闭"
+        onClose={closeRename}
+        footer={(
+          <>
+            <Button variant="outline" disabled={renamePending} onClick={closeRename}>取消</Button>
+            <Button
+              variant="primary"
+              disabled={renamePending || renameValue.trim() === ''}
+              onClick={() => { void submitRename() }}
+            >
+              重命名
+            </Button>
+          </>
+        )}
+      >
+        <input
+          className={css.renameInput}
+          value={renameValue}
+          maxLength={200}
+          aria-label="对话名称"
+          autoFocus
+          disabled={renamePending}
+          onFocus={event => { event.currentTarget.select() }}
+          onChange={event => { setRenameValue(event.target.value); setRenameError(undefined) }}
+          onKeyDown={event => {
+            if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
+              event.preventDefault()
+              void submitRename()
+            }
+          }}
+        />
+        {renameError !== undefined && <div className={css.renameError} role="alert">{renameError}</div>}
+      </Modal>
 
       <Modal
         open={deleteOpen}

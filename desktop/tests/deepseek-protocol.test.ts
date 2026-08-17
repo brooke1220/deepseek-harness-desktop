@@ -140,6 +140,7 @@ test('adapter maps auth, paginated conversations, history, creation, rename, and
     role: 'assistant',
     content: '[fixture assistant text]',
     reasoning: '[fixture reasoning]',
+    reasoningDurationSeconds: 13,
     sources: [{
       title: 'Fixture source',
       url: 'https://example.test/source',
@@ -147,7 +148,13 @@ test('adapter maps auth, paginated conversations, history, creation, rename, and
     }],
     status: 'complete',
   })
-  assert.equal(fetched.lastMessageId, 1002)
+  assert.deepEqual(detail.messages[2], {
+    id: '1003',
+    role: 'assistant',
+    content: '[fixture template response]',
+    status: 'complete',
+  })
+  assert.equal(fetched.lastMessageId, 1003)
 
   const created = await client.createConversation()
   assert.equal(created.id, 'session_created')
