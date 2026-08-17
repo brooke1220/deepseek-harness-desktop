@@ -15,6 +15,9 @@ const RECENT_CONVERSATIONS = [
   { id: 'docker-build', title: 'pengboting@pengbotingdeMac-mini be_work_ai % docker build' },
 ] as const
 
+/** Recent rows visible before the menu offers the native-style overflow control. */
+const RECENT_COLLAPSED_LIMIT = 5
+
 /**
  * Browser-world bootstrap mounted by Electron after the embedded Harness page
  * becomes ready. It keeps one static menu after the Workspace tree while React
@@ -27,6 +30,7 @@ export const HARNESS_RECENT_MENU_SCRIPT = String.raw`
   if (previous && typeof previous.dispose === 'function') previous.dispose()
 
   const items = ${JSON.stringify(RECENT_CONVERSATIONS)}
+  const collapsedLimit = ${RECENT_COLLAPSED_LIMIT}
   const workspaceLabels = new Set(['工作区', 'Workspaces'])
   const sessionTreeLabels = new Set(['会话', 'Sessions'])
 
@@ -40,9 +44,11 @@ export const HARNESS_RECENT_MENU_SCRIPT = String.raw`
   menu.append(heading)
 
   const list = document.createElement('div')
+  list.id = 'deepseek-desktop-recent-list'
   list.className = 'deepseek-desktop-recent-list'
   menu.append(list)
 
+  const recentButtons = []
   for (const item of items) {
     const button = document.createElement('button')
     button.type = 'button'
@@ -59,7 +65,30 @@ export const HARNESS_RECENT_MENU_SCRIPT = String.raw`
         detail: { id: item.id, title: item.title },
       }))
     })
+    recentButtons.push(button)
     list.append(button)
+  }
+
+  const remainingCount = Math.max(0, items.length - collapsedLimit)
+  if (remainingCount > 0) {
+    let expanded = false
+    const overflowButton = document.createElement('button')
+    overflowButton.type = 'button'
+    overflowButton.className = 'deepseek-desktop-recent-overflow'
+    overflowButton.setAttribute('aria-controls', list.id)
+    const renderExpansion = () => {
+      recentButtons.forEach((button, index) => {
+        button.hidden = !expanded && index >= collapsedLimit
+      })
+      overflowButton.setAttribute('aria-expanded', String(expanded))
+      overflowButton.textContent = expanded ? '收起' : '展开其余 ' + remainingCount + ' 个会话'
+    }
+    overflowButton.addEventListener('click', () => {
+      expanded = !expanded
+      renderExpansion()
+    })
+    menu.append(overflowButton)
+    renderExpansion()
   }
 
   const findWorkspaceTree = () => {
