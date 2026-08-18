@@ -32,6 +32,7 @@ interface ApiEnvelope {
 export type CompletionDelta =
   | { type: 'content'; delta: string }
   | { type: 'reasoning'; delta: string }
+  | { type: 'reasoning-duration'; seconds: number }
   | { type: 'sources'; sources: ChatSource[] }
   | { type: 'done' }
 
@@ -524,6 +525,9 @@ export class CompletionDecoder {
         : string(fragment.content, 'completion fragment.content')
       this.fragments.push({ type, content })
       if (content !== '') events.push(...this.fragmentContent(type, content))
+      if (type === 'THINK' && fragment.elapsed_secs !== undefined) {
+        events.push(this.reasoningDuration(fragment.elapsed_secs))
+      }
       if (fragment.results !== undefined) events.push(...this.sources(fragment.results))
       if (fragment.result !== undefined) events.push(...this.sources([fragment.result]))
     }
@@ -558,6 +562,9 @@ export class CompletionDecoder {
       fragment.type = string(value, 'completion fragment type')
       return []
     }
+    if (field === 'elapsed_secs' && fragment.type === 'THINK') {
+      return [this.reasoningDuration(value)]
+    }
     if (field === 'results') return this.sources(value)
     if (field === 'result') return this.sources([value])
     return []
@@ -569,6 +576,16 @@ export class CompletionDecoder {
       return [{ type: 'content', delta: content }]
     }
     return []
+  }
+
+  private reasoningDuration(value: unknown): Extract<CompletionDelta, { type: 'reasoning-duration' }> {
+    const seconds = number(value, 'completion reasoning duration')
+    if (seconds < 0) {
+      throw new DeepSeekProtocolError(
+        `completion reasoning duration is negative (${DEEPSEEK_PROTOCOL_REVISION})`,
+      )
+    }
+    return { type: 'reasoning-duration', seconds }
   }
 
   private sources(value: unknown): CompletionDelta[] {
@@ -701,10 +718,13 @@ export class DeepSeekWebAdapter {
       body: JSON.stringify({
         chat_session_id: conversationId,
         parent_message_id: parentMessageId,
+        model_type: parentMessageId === null ? 'default' : null,
         prompt,
         ref_file_ids: [],
         thinking_enabled: options.thinkingEnabled,
         search_enabled: options.searchEnabled,
+        action: null,
+        preempt: false,
       }),
       headers: { 'x-ds-pow-response': powHeader(challenge, answer) },
       signal,
@@ -733,6 +753,7 @@ export class DeepSeekWebAdapter {
       throw new DeepSeekProtocolError(`completion response has no body (${DEEPSEEK_PROTOCOL_REVISION})`)
     }
     const decoder = new SseDecoder()
+    const completionDecoder = new CompletionDecoder()
     const textDecoder = new TextDecoder()
     const reader = response.body.getReader()
     try {
@@ -741,7 +762,7 @@ export class DeepSeekWebAdapter {
         if (part.done) break
         const frames = decoder.push(textDecoder.decode(part.value, { stream: true }))
         for (const frame of frames) {
-          for (const event of decodeCompletionFrame(frame)) {
+          for (const event of completionDecoder.push(frame)) {
             onDelta(event)
             if (event.type === 'done') {
               await reader.cancel().catch(() => {})
@@ -751,7 +772,7 @@ export class DeepSeekWebAdapter {
         }
       }
       for (const frame of decoder.push(textDecoder.decode())) {
-        for (const event of decodeCompletionFrame(frame)) {
+        for (const event of completionDecoder.push(frame)) {
           onDelta(event)
           if (event.type === 'done') {
             await reader.cancel().catch(() => {})
@@ -760,7 +781,7 @@ export class DeepSeekWebAdapter {
         }
       }
       for (const frame of decoder.finish()) {
-        for (const event of decodeCompletionFrame(frame)) {
+        for (const event of completionDecoder.push(frame)) {
           onDelta(event)
           if (event.type === 'done') {
             await reader.cancel().catch(() => {})

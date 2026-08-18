@@ -507,6 +507,13 @@ export class DeepSeekChatService {
           type: 'reasoning-delta', requestId, conversationId: retry.conversationId,
           messageId, delta: delta.delta,
         })
+      } else if (delta.type === 'reasoning-duration') {
+        const snapshot = this.activeByRequest.get(requestId)?.snapshot
+        if (snapshot !== undefined) snapshot.reasoningDurationSeconds = delta.seconds
+        emit({
+          type: 'reasoning-duration', requestId, conversationId: retry.conversationId,
+          messageId, seconds: delta.seconds,
+        })
       } else if (delta.type === 'sources') {
         const snapshot = this.activeByRequest.get(requestId)?.snapshot
         if (snapshot !== undefined) snapshot.sources = delta.sources.map(source => ({ ...source }))

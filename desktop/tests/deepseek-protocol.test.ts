@@ -4,6 +4,7 @@ import test from 'node:test'
 import type { Session } from 'electron'
 import {
   DEEPSEEK_SIGN_IN_URL,
+  CompletionDecoder,
   decodeCompletionFrame,
   DeepSeekAuthError,
   DeepSeekProtocolError,
@@ -107,10 +108,35 @@ test('SSE decoder preserves frames across CRLF chunk boundaries', () => {
   const decoder = new SseDecoder()
   assert.deepEqual(decoder.push('event: message\r\ndata: {"p":"response/content","o":"APPEND","v":"a"}\r'), [])
   assert.deepEqual(decoder.push('\n\r\ndata: [DO'), [
-    '{"p":"response/content","o":"APPEND","v":"a"}',
+    { event: 'message', data: '{"p":"response/content","o":"APPEND","v":"a"}' },
   ])
-  assert.deepEqual(decoder.push('NE]\n\n'), ['[DONE]'])
+  assert.deepEqual(decoder.push('NE]\n\n'), [{ data: '[DONE]' }])
   assert.deepEqual(decoder.finish(), [])
+})
+
+test('completion decoder preserves patch state across modern DeepSeek frames', () => {
+  const decoder = new CompletionDecoder()
+  const frames = [
+    { event: 'ready', data: '{"request_message_id":1,"response_message_id":2}' },
+    { data: '{"v":{"response":{"status":"WIP","fragments":[{"type":"THINK","content":""}]}}}' },
+    { data: '{"p":"response/fragments/-1/content","o":"APPEND","v":"rea"}' },
+    { data: '{"v":"son"}' },
+    { data: '{"p":"response/fragments/-1/elapsed_secs","o":"SET","v":1.6}' },
+    { data: '{"p":"response/fragments","o":"APPEND","v":[{"type":"RESPONSE","content":""}]}' },
+    { data: '{"p":"response/fragments/-1/content","o":"APPEND","v":"answer"}' },
+    { data: '{"p":"response","o":"BATCH","v":[{"p":"accumulated_token_usage","v":10},{"p":"quasi_status","v":"FINISHED"}]}' },
+    { data: '{"p":"response/status","v":"FINISHED"}' },
+    { event: 'update_session', data: '{}' },
+    { event: 'close', data: '{}' },
+  ]
+
+  assert.deepEqual(frames.flatMap(frame => decoder.push(frame)), [
+    { type: 'reasoning', delta: 'rea' },
+    { type: 'reasoning', delta: 'son' },
+    { type: 'reasoning-duration', seconds: 1.6 },
+    { type: 'content', delta: 'answer' },
+    { type: 'done' },
+  ])
 })
 
 test('completion frames map text, reasoning, sources, metadata, and completion', () => {
@@ -247,10 +273,13 @@ test('adapter sends a fixed completion request and parses chunked SSE', async ()
   assert.deepEqual(JSON.parse(String(session.calls[1]?.init.body)), {
     chat_session_id: 'session_1',
     parent_message_id: 1002,
+    model_type: null,
     prompt: '[fixture prompt]',
     ref_file_ids: [],
     thinking_enabled: true,
     search_enabled: true,
+    action: null,
+    preempt: false,
   })
   const headers = session.calls[1]?.init.headers as Record<string, string>
   const challengeHeaders = session.calls[0]?.init.headers as Record<string, string>
@@ -266,6 +295,42 @@ test('adapter sends a fixed completion request and parses chunked SSE', async ()
       target_path: POW_CHALLENGE.targetPath,
     },
   )
+})
+
+test('adapter parses stateful fragment patches from the modern completion stream', async () => {
+  const session = new FakeSession()
+  session.responses.push(
+    powChallengeResponse(),
+    streamResponse([
+      'event: ready\ndata: {"request_message_id":1,"response_message_id":2}\n\n',
+      'data: {"v":{"response":{"status":"WIP","fragments":[{"type":"THINK","content":""}]}}}\n\n',
+      'data: {"p":"response/fragments/-1/content","o":"APPEND","v":"rea"}\n\n',
+      'data: {"v":"son"}\n\n',
+      'data: {"p":"response/fragments/-1/elapsed_secs","o":"SET","v":1.6}\n\n',
+      'data: {"p":"response/fragments","o":"APPEND","v":[{"type":"RESPONSE","content":""}]}\n\n',
+      'data: {"p":"response/fragments/-1/content","o":"APPEND","v":"answer"}\n\n',
+      'data: {"p":"response/status","o":"SET","v":"FINISHED"}\n\n',
+    ]),
+  )
+  const events: unknown[] = []
+
+  await adapter(session).complete(
+    'session_1',
+    null,
+    '[fixture prompt]',
+    { thinkingEnabled: true, searchEnabled: true },
+    new AbortController().signal,
+    event => events.push(event),
+  )
+
+  assert.deepEqual(events, [
+    { type: 'reasoning', delta: 'rea' },
+    { type: 'reasoning', delta: 'son' },
+    { type: 'reasoning-duration', seconds: 1.6 },
+    { type: 'content', delta: 'answer' },
+    { type: 'done' },
+  ])
+  assert.equal(JSON.parse(String(session.calls[1]?.init.body)).model_type, 'default')
 })
 
 test('adapter rejects an unsupported PoW challenge before completion', async () => {

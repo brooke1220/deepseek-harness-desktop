@@ -217,14 +217,17 @@ test('controller blocks duplicate lazy sends and replays all stream events that 
 
   const base = { requestId: 'request_new', conversationId: 'session_new', messageId: 'assistant_new' }
   harness.emit({ type: 'stream', event: { type: 'reasoning-delta', ...base, sequence: 1, delta: 'reason' } })
-  harness.emit({ type: 'stream', event: { type: 'content-delta', ...base, sequence: 2, delta: 'answer' } })
+  harness.emit({ type: 'stream', event: {
+    type: 'reasoning-duration', ...base, sequence: 2, seconds: 1.6,
+  } })
+  harness.emit({ type: 'stream', event: { type: 'content-delta', ...base, sequence: 3, delta: 'answer' } })
   harness.emit({ type: 'stream', event: {
     type: 'sources',
     ...base,
-    sequence: 3,
+    sequence: 4,
     sources: [{ title: 'Fixture source', url: 'https://example.test' }],
   } })
-  harness.emit({ type: 'stream', event: { type: 'done', ...base, sequence: 4 } })
+  harness.emit({ type: 'stream', event: { type: 'done', ...base, sequence: 5 } })
   receipt.resolve({
     requestId: 'request_new',
     conversationId: 'session_new',
@@ -243,6 +246,7 @@ test('controller blocks duplicate lazy sends and replays all stream events that 
       role: 'assistant',
       content: 'answer',
       reasoning: 'reason',
+      reasoningDurationSeconds: 1.6,
       sources: [{ title: 'Fixture source', url: 'https://example.test' }],
       status: 'complete',
     },

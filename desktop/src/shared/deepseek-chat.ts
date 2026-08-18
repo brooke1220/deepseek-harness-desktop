@@ -81,6 +81,7 @@ export interface ActiveChatGeneration extends SendMessageReceipt {
   parentMessageId: string | number | null
   prompt: string
   reasoning?: string | undefined
+  reasoningDurationSeconds?: number | undefined
   sequence: number
   sources?: ChatSource[] | undefined
 }
@@ -108,6 +109,10 @@ export type ChatStreamEventPayload = ChatStreamIdentity & (
   | {
     type: 'reasoning-delta'
     delta: string
+  }
+  | {
+    type: 'reasoning-duration'
+    seconds: number
   }
   | {
     type: 'sources'

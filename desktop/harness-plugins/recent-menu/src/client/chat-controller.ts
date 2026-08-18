@@ -290,6 +290,7 @@ export class DesktopChatController {
           id: receipt.assistantMessageId,
           content: '',
           reasoning: undefined,
+          reasoningDurationSeconds: undefined,
           sources: undefined,
           status: 'streaming',
           error: undefined,
@@ -574,6 +575,14 @@ export class DesktopChatController {
       this.syncActiveDetail(conversationId)
       return
     }
+    if (detail !== undefined && stream.type === 'reasoning-duration') {
+      this.details.set(conversationId, updateMessage(detail, stream.messageId, message => ({
+        ...message,
+        reasoningDurationSeconds: stream.seconds,
+      })))
+      this.syncActiveDetail(conversationId)
+      return
+    }
     if (stream.type === 'done') {
       if (detail !== undefined) {
         this.details.set(conversationId, updateMessage(detail, stream.messageId, message => ({
@@ -688,6 +697,11 @@ export class DesktopChatController {
           role: 'assistant',
           content,
           ...(reasoning === undefined ? {} : { reasoning }),
+          ...(currentAssistant?.reasoningDurationSeconds !== undefined
+            ? { reasoningDurationSeconds: currentAssistant.reasoningDurationSeconds }
+            : generation.reasoningDurationSeconds === undefined
+              ? {}
+              : { reasoningDurationSeconds: generation.reasoningDurationSeconds }),
           ...(currentAssistant?.sources !== undefined
             ? { sources: currentAssistant.sources }
             : generation.sources === undefined ? {} : { sources: generation.sources }),

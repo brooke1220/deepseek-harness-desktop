@@ -34,6 +34,7 @@ import {
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import { errorMessage, type ChatControllerSnapshot, type DesktopChatController } from './chat-controller'
+import { stripDeepSeekCitationMarkers } from './citation-markers'
 import css from './DeepSeekChat.module.css'
 
 export interface DeepSeekChatInjected {
@@ -152,7 +153,7 @@ function MessageView({ message }: { message: ChatMessage }) {
       <Reasoning message={message} />
       {message.content !== '' && (
         <MarkdownText
-          text={message.content}
+          text={stripDeepSeekCitationMarkers(message.content)}
           streaming={streaming}
           codeLabels={{ copyLabel: '复制', copiedLabel: '已复制' }}
         />
