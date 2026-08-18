@@ -7,10 +7,12 @@ import {
 } from 'node:fs'
 import type {
   ActiveChatGeneration,
+  AttachmentPreviewData,
   AuthStatus,
   ChatOptions,
   ChatStreamEvent,
   ChatStreamEventPayload,
+  ConversationMode,
   ConversationDetail,
   ConversationPage,
   ConversationSummary,
@@ -18,8 +20,11 @@ import type {
   DesktopChatRuntimeState,
   DesktopChatUiState,
   EditMessageRequest,
+  RegenerateMessageRequest,
   SendMessageReceipt,
   SendMessageRequest,
+  UploadAttachmentRequest,
+  UploadedAttachment,
 } from '../../shared/deepseek-chat'
 import {
   DEEPSEEK_API_BASE,
@@ -53,19 +58,29 @@ interface DeepSeekChatServiceOptions {
   publish: (event: DesktopChatEvent) => void
 }
 
-interface RetryRecord {
+interface GenerationRecordBase {
   conversationId: string
   parentMessageId: WireMessageId | null
-  editMessageId?: WireMessageId | undefined
   prompt: string
   options: ChatOptions
 }
+
+type RetryRecord = GenerationRecordBase & (
+  | { kind: 'completion'; mode: ConversationMode; refFileIds: string[] }
+  | { kind: 'edit'; messageId: WireMessageId; refFileIds?: string[] | undefined }
+  | { kind: 'regenerate'; messageId: WireMessageId }
+)
 
 interface ActiveGeneration {
   controller: AbortController
   finished: Promise<void>
   snapshot: ActiveChatGeneration
   terminal: boolean
+}
+
+interface ActiveUpload {
+  controller: AbortController
+  finished: Promise<void>
 }
 
 function isDeepSeekNavigation(target: string): boolean {
@@ -132,6 +147,7 @@ export class DeepSeekChatService {
   private readonly activeByConversation = new Map<string, string>()
   private readonly retries = new Map<string, RetryRecord>()
   private readonly latestRetryByConversation = new Map<string, string>()
+  private readonly attachmentUploads = new Map<string, ActiveUpload>()
   private authHeaders: Record<string, string> = {}
   private authRevision = 0
   private authStatus: AuthStatus = { state: 'checking' }
@@ -182,6 +198,10 @@ export class DeepSeekChatService {
     for (const generation of this.activeByRequest.values()) generation.controller.abort()
     this.authHeaders = {}
     this.authRevision += 1
+    this.updateAuthStatus({ state: 'signed-out' })
+    const uploads = [...this.attachmentUploads.values()]
+    for (const upload of uploads) upload.controller.abort()
+    await Promise.all(uploads.map(upload => upload.finished))
     this.retries.clear()
     this.latestRetryByConversation.clear()
     await this.browserSession.clearStorageData()
@@ -189,7 +209,6 @@ export class DeepSeekChatService {
     this.loginWindow?.destroy()
     this.loginWindow = undefined
     this.setUiState({ mode: 'project' })
-    this.updateAuthStatus({ state: 'signed-out' })
   }
 
   public async listConversations(cursor?: string): Promise<ConversationPage> {
@@ -208,6 +227,37 @@ export class DeepSeekChatService {
     const created = await this.runRequest(() => this.adapter.createConversation())
     this.options.publish({ type: 'conversations-changed' })
     return created
+  }
+
+  public async getAttachmentPreview(fileId: string): Promise<AttachmentPreviewData> {
+    await this.requireSignedIn()
+    return await this.runRequest(() => this.adapter.getAttachmentPreview(fileId))
+  }
+
+  public async uploadAttachment(request: UploadAttachmentRequest): Promise<UploadedAttachment> {
+    if (this.attachmentUploads.has(request.uploadId)) throw new Error('上传任务已存在')
+    const controller = new AbortController()
+    let finishUpload: () => void = () => {}
+    const finished = new Promise<void>(resolve => { finishUpload = resolve })
+    const upload = { controller, finished }
+    this.attachmentUploads.set(request.uploadId, upload)
+    try {
+      await this.requireSignedIn()
+      controller.signal.throwIfAborted()
+      return await this.runRequest(() => this.adapter.uploadAttachment(request, controller.signal))
+    } finally {
+      if (this.attachmentUploads.get(request.uploadId) === upload) {
+        this.attachmentUploads.delete(request.uploadId)
+      }
+      finishUpload()
+    }
+  }
+
+  public async cancelAttachmentUpload(uploadId: string): Promise<void> {
+    const upload = this.attachmentUploads.get(uploadId)
+    if (upload === undefined) return
+    upload.controller.abort()
+    await upload.finished
   }
 
   public async renameConversation(conversationId: string, title: string): Promise<number> {
@@ -241,28 +291,75 @@ export class DeepSeekChatService {
     } else {
       conversationId = request.conversationId
       const fetched = await this.runRequest(() => this.adapter.getConversation(conversationId))
-      parentMessageId = fetched.lastMessageId
+      if (request.parentMessageId === undefined) {
+        parentMessageId = fetched.lastMessageId
+      } else {
+        const selectedParent = (fetched.detail.messageTree ?? fetched.detail.messages)
+          .find(message => message.id === request.parentMessageId)
+        if (selectedParent === undefined) throw new Error('所选对话分支已发生变化，请刷新后重试')
+        parentMessageId = wireMessageId(selectedParent.id)
+      }
     }
     return this.startGeneration({
+      kind: 'completion',
       conversationId,
       parentMessageId,
       prompt: request.prompt,
       options: { ...request.options },
+      mode: request.mode,
+      refFileIds: [...request.refFileIds],
     })
   }
 
   public async editMessage(request: EditMessageRequest): Promise<SendMessageReceipt> {
     await this.requireSignedIn()
     const fetched = await this.runRequest(() => this.adapter.getConversation(request.conversationId))
-    const messageIndex = fetched.detail.messages.findIndex(message => message.id === request.messageId)
-    const edited = fetched.detail.messages[messageIndex]
+    const messages = fetched.detail.messageTree ?? fetched.detail.messages
+    const messageIndex = messages.findIndex(message => message.id === request.messageId)
+    const edited = messages[messageIndex]
     if (edited?.role !== 'user') throw new Error('只能编辑用户消息')
-    const previous = fetched.detail.messages[messageIndex - 1]
+    const previous = edited.parentId === undefined
+      ? messages[messageIndex - 1]
+      : edited.parentId === null
+        ? undefined
+        : messages.find(message => message.id === edited.parentId)
     return this.startGeneration({
+      kind: 'edit',
       conversationId: request.conversationId,
       parentMessageId: previous === undefined ? null : wireMessageId(previous.id),
-      editMessageId: wireMessageId(edited.id),
+      messageId: wireMessageId(edited.id),
       prompt: request.prompt,
+      options: { ...request.options },
+      ...(request.refFileIds === undefined ? {} : { refFileIds: [...request.refFileIds] }),
+    })
+  }
+
+  public async regenerateMessage(request: RegenerateMessageRequest): Promise<SendMessageReceipt> {
+    await this.requireSignedIn()
+    const fetched = await this.runRequest(() => this.adapter.getConversation(request.conversationId))
+    const messages = fetched.detail.messageTree ?? fetched.detail.messages
+    const messageIndex = messages.findIndex(message => message.id === request.messageId)
+    const regenerated = messages[messageIndex]
+    if (regenerated?.role !== 'assistant') throw new Error('只能重新生成助手消息')
+    let userIndex = messageIndex - 1
+    while (userIndex >= 0 && messages[userIndex]?.role !== 'user') userIndex -= 1
+    const user = regenerated.parentId === undefined
+      ? messages[userIndex]
+      : regenerated.parentId === null
+        ? undefined
+        : messages.find(message => message.id === regenerated.parentId)
+    if (user?.role !== 'user') throw new Error('找不到对应的用户消息')
+    const previous = user.parentId === undefined
+      ? messages[userIndex - 1]
+      : user.parentId === null
+        ? undefined
+        : messages.find(message => message.id === user.parentId)
+    return this.startGeneration({
+      kind: 'regenerate',
+      conversationId: request.conversationId,
+      parentMessageId: previous === undefined ? null : wireMessageId(previous.id),
+      messageId: wireMessageId(regenerated.id),
+      prompt: user.content,
       options: { ...request.options },
     })
   }
@@ -350,6 +447,7 @@ export class DeepSeekChatService {
 
   public dispose(): void {
     for (const generation of this.activeByRequest.values()) generation.controller.abort()
+    for (const upload of this.attachmentUploads.values()) upload.controller.abort()
     this.loginWindow?.destroy()
     this.loginWindow = undefined
   }
@@ -557,20 +655,31 @@ export class DeepSeekChatService {
     }
 
     try {
-      if (retry.editMessageId === undefined) {
+      if (retry.kind === 'completion') {
         await this.adapter.complete(
           retry.conversationId,
           retry.parentMessageId,
           retry.prompt,
           retry.options,
+          retry.mode,
+          retry.refFileIds,
+          signal,
+          onDelta,
+        )
+      } else if (retry.kind === 'edit') {
+        await this.adapter.editMessage(
+          retry.conversationId,
+          retry.messageId,
+          retry.prompt,
+          retry.options,
+          retry.refFileIds,
           signal,
           onDelta,
         )
       } else {
-        await this.adapter.editMessage(
+        await this.adapter.regenerateMessage(
           retry.conversationId,
-          retry.editMessageId,
-          retry.prompt,
+          retry.messageId,
           retry.options,
           signal,
           onDelta,
@@ -648,8 +757,12 @@ export type DeepSeekChatServiceApi = Pick<DeepSeekChatService,
   | 'listConversations'
   | 'getConversation'
   | 'createConversation'
+  | 'getAttachmentPreview'
+  | 'uploadAttachment'
+  | 'cancelAttachmentUpload'
   | 'sendMessage'
   | 'editMessage'
+  | 'regenerateMessage'
   | 'stopGeneration'
   | 'retryMessage'
   | 'renameConversation'

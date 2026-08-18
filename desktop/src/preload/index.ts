@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type {
+  AttachmentPreviewData,
   AuthStatus,
   ConversationDetail,
   ConversationPage,
@@ -9,8 +10,11 @@ import type {
   DesktopChatRuntimeState,
   DesktopChatUiState,
   EditMessageRequest,
+  RegenerateMessageRequest,
   SendMessageReceipt,
   SendMessageRequest,
+  UploadAttachmentRequest,
+  UploadedAttachment,
 } from '../shared/deepseek-chat'
 import { DEEPSEEK_CHAT_IPC } from '../shared/deepseek-chat'
 
@@ -36,11 +40,23 @@ const chat: DeepSeekChatBridge = {
   createConversation: (): Promise<ConversationSummary> => (
     ipcRenderer.invoke(DEEPSEEK_CHAT_IPC.createConversation)
   ),
+  getAttachmentPreview: (fileId: string): Promise<AttachmentPreviewData> => (
+    ipcRenderer.invoke(DEEPSEEK_CHAT_IPC.getAttachmentPreview, fileId)
+  ),
+  uploadAttachment: (request: UploadAttachmentRequest): Promise<UploadedAttachment> => (
+    ipcRenderer.invoke(DEEPSEEK_CHAT_IPC.uploadAttachment, request)
+  ),
+  cancelAttachmentUpload: (uploadId: string): Promise<void> => (
+    ipcRenderer.invoke(DEEPSEEK_CHAT_IPC.cancelAttachmentUpload, uploadId)
+  ),
   sendMessage: (request: SendMessageRequest): Promise<SendMessageReceipt> => (
     ipcRenderer.invoke(DEEPSEEK_CHAT_IPC.sendMessage, request)
   ),
   editMessage: (request: EditMessageRequest): Promise<SendMessageReceipt> => (
     ipcRenderer.invoke(DEEPSEEK_CHAT_IPC.editMessage, request)
+  ),
+  regenerateMessage: (request: RegenerateMessageRequest): Promise<SendMessageReceipt> => (
+    ipcRenderer.invoke(DEEPSEEK_CHAT_IPC.regenerateMessage, request)
   ),
   stopGeneration: (requestId: string): Promise<void> => (
     ipcRenderer.invoke(DEEPSEEK_CHAT_IPC.stopGeneration, requestId)

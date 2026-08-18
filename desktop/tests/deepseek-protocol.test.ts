@@ -64,6 +64,11 @@ const EDIT_POW_CHALLENGE: DeepSeekPowChallenge = {
   targetPath: '/api/v0/chat/edit_message',
 }
 
+const UPLOAD_POW_CHALLENGE: DeepSeekPowChallenge = {
+  ...POW_CHALLENGE,
+  targetPath: '/api/v0/file/upload_file',
+}
+
 function powChallengeResponse(challenge: DeepSeekPowChallenge = POW_CHALLENGE): Response {
   return jsonResponse({
     code: 0,
@@ -147,6 +152,15 @@ test('completion decoder preserves patch state across modern DeepSeek frames', (
   ])
 })
 
+test('completion decoder ignores valueless control packets and finishes on close', () => {
+  const decoder = new CompletionDecoder()
+
+  assert.deepEqual(decoder.push({
+    data: '{"p":"response/has_pending_fragment","o":"SET"}',
+  }), [])
+  assert.deepEqual(decoder.push({ event: 'close', data: '{}' }), [{ type: 'done' }])
+})
+
 test('completion frames map text, reasoning, sources, metadata, and completion', () => {
   assert.deepEqual(decodeCompletionFrame('{"p":"response/content","o":"APPEND","v":"answer"}'), [
     { type: 'content', delta: 'answer' },
@@ -214,6 +228,14 @@ test('adapter maps auth, paginated conversations, history, creation, rename, and
   assert.equal(detail.title, 'Fixture history')
   assert.equal(detail.messages[0]?.id, '1001')
   assert.equal(detail.messages[0]?.role, 'user')
+  assert.deepEqual(detail.messages[0]?.attachments, [{
+    id: 'file_fixture',
+    fileId: 'file_fixture',
+    name: 'notes.txt',
+    mimeType: 'text/plain',
+    size: 321,
+    kind: 'file',
+  }])
   assert.deepEqual(detail.messages[1], {
     id: '1002',
     role: 'assistant',
@@ -255,6 +277,89 @@ test('adapter maps auth, paginated conversations, history, creation, rename, and
   assert.equal(headers.cookie, undefined)
 })
 
+test('adapter projects the newest history branch and preserves all sibling messages', async () => {
+  const session = new FakeSession()
+  session.responses.push(jsonResponse({
+    code: 0,
+    data: {
+      biz_data: {
+        chat_session: { id: 'session_branches', title: 'Fixture branches' },
+        chat_messages: [
+          { message_id: 1, parent_id: null, role: 'USER', content: 'Initial question' },
+          { message_id: 2, parent_id: 1, role: 'ASSISTANT', content: 'Initial answer' },
+          { message_id: 3, parent_id: 2, role: 'USER', content: 'Old follow-up' },
+          { message_id: 4, parent_id: 3, role: 'ASSISTANT', content: 'Old branch answer' },
+          { message_id: 5, parent_id: 2, role: 'USER', content: 'Edited follow-up' },
+          { message_id: 6, parent_id: 5, role: 'ASSISTANT', content: 'First answer' },
+          { message_id: 7, parent_id: 5, role: 'ASSISTANT', content: 'Regenerated answer' },
+        ],
+      },
+    },
+  }))
+
+  const fetched = await adapter(session).getConversation('session_branches')
+
+  assert.deepEqual(fetched.detail.messages.map(message => ({
+    id: message.id,
+    parentId: message.parentId,
+    branchIndex: message.branchIndex,
+    branchCount: message.branchCount,
+  })), [
+    { id: '1', parentId: null, branchIndex: 1, branchCount: 1 },
+    { id: '2', parentId: '1', branchIndex: 1, branchCount: 1 },
+    { id: '5', parentId: '2', branchIndex: 2, branchCount: 2 },
+    { id: '7', parentId: '5', branchIndex: 2, branchCount: 2 },
+  ])
+  assert.equal(fetched.detail.messageTree?.length, 7)
+  assert.equal(fetched.lastMessageId, 7)
+})
+
+test('adapter rejects malformed parent-linked message trees', async () => {
+  const cases = [
+    {
+      label: 'missing parent',
+      messages: [
+        { message_id: 1, parent_id: 999, role: 'USER', content: 'Question' },
+      ],
+      pattern: /missing parent/,
+    },
+    {
+      label: 'duplicate id',
+      messages: [
+        { message_id: 1, parent_id: null, role: 'USER', content: 'First question' },
+        { message_id: 1, parent_id: null, role: 'USER', content: 'Second question' },
+      ],
+      pattern: /duplicate id/,
+    },
+    {
+      label: 'parent cycle',
+      messages: [
+        { message_id: 1, parent_id: 2, role: 'USER', content: 'First question' },
+        { message_id: 2, parent_id: 1, role: 'USER', content: 'Second question' },
+      ],
+      pattern: /parent cycle/,
+    },
+  ] as const
+
+  for (const fixtureCase of cases) {
+    const session = new FakeSession()
+    session.responses.push(jsonResponse({
+      code: 0,
+      data: {
+        biz_data: {
+          chat_session: { id: `session_${fixtureCase.label}`, title: 'Malformed tree' },
+          chat_messages: fixtureCase.messages,
+        },
+      },
+    }))
+    await assert.rejects(
+      adapter(session).getConversation('session_malformed'),
+      error => error instanceof DeepSeekProtocolError && fixtureCase.pattern.test(error.message),
+      fixtureCase.label,
+    )
+  }
+})
+
 test('adapter sends a fixed completion request and parses chunked SSE', async () => {
   const session = new FakeSession()
   session.responses.push(
@@ -272,6 +377,8 @@ test('adapter sends a fixed completion request and parses chunked SSE', async ()
     1002,
     '[fixture prompt]',
     { thinkingEnabled: true, searchEnabled: true },
+    'quick',
+    ['file_fixture'],
     new AbortController().signal,
     event => events.push(event),
   )
@@ -289,7 +396,7 @@ test('adapter sends a fixed completion request and parses chunked SSE', async ()
     parent_message_id: 1002,
     model_type: null,
     prompt: '[fixture prompt]',
-    ref_file_ids: [],
+    ref_file_ids: ['file_fixture'],
     thinking_enabled: true,
     search_enabled: true,
     action: null,
@@ -333,6 +440,8 @@ test('adapter parses stateful fragment patches from the modern completion stream
     null,
     '[fixture prompt]',
     { thinkingEnabled: true, searchEnabled: true },
+    'expert',
+    [],
     new AbortController().signal,
     event => events.push(event),
   )
@@ -344,7 +453,136 @@ test('adapter parses stateful fragment patches from the modern completion stream
     { type: 'content', delta: 'answer' },
     { type: 'done' },
   ])
-  assert.equal(JSON.parse(String(session.calls[1]?.init.body)).model_type, 'default')
+  assert.equal(JSON.parse(String(session.calls[1]?.init.body)).model_type, 'expert')
+  assert.deepEqual(JSON.parse(String(session.calls[1]?.init.body)).ref_file_ids, [])
+})
+
+test('adapter uploads documents and forks images for vision before polling', async () => {
+  const documentSession = new FakeSession()
+  documentSession.responses.push(
+    powChallengeResponse(UPLOAD_POW_CHALLENGE),
+    jsonResponse({ code: 0, data: { biz_data: { id: 'file_document', status: 'PENDING' } } }),
+    jsonResponse({
+      code: 0,
+      data: { biz_data: { files: [{ id: 'file_document', status: 'SUCCESS' }] } },
+    }),
+  )
+  const document = await adapter(documentSession, UPLOAD_POW_CHALLENGE).uploadAttachment({
+    uploadId: 'upload_document',
+    name: 'notes.txt',
+    mimeType: 'text/plain',
+    bytes: new TextEncoder().encode('fixture').buffer,
+    mode: 'quick',
+  }, new AbortController().signal)
+  assert.deepEqual(document, {
+    fileId: 'file_document',
+    name: 'notes.txt',
+    mimeType: 'text/plain',
+    size: 7,
+    kind: 'file',
+  })
+  assert.match(documentSession.calls[1]?.url ?? '', /\/file\/upload_file$/)
+  assert.ok(documentSession.calls[1]?.init.body instanceof FormData)
+  assert.equal((documentSession.calls[1]?.init.headers as Record<string, string>)['content-type'], undefined)
+  assert.match(documentSession.calls[2]?.url ?? '', /\/file\/fetch_files\?file_ids=file_document$/)
+
+  const completedSession = new FakeSession()
+  completedSession.responses.push(
+    powChallengeResponse(UPLOAD_POW_CHALLENGE),
+    jsonResponse({ code: 0, data: { biz_data: { id: 'file_completed', status: 'SUCCESS' } } }),
+  )
+  const completed = await adapter(completedSession, UPLOAD_POW_CHALLENGE).uploadAttachment({
+    uploadId: 'upload_completed',
+    name: 'completed.txt',
+    mimeType: 'text/plain',
+    bytes: new TextEncoder().encode('complete').buffer,
+    mode: 'quick',
+  }, new AbortController().signal)
+  assert.equal(completed.fileId, 'file_completed')
+  assert.equal(completedSession.calls.length, 2)
+
+  const quickImageSession = new FakeSession()
+  quickImageSession.responses.push(
+    powChallengeResponse(UPLOAD_POW_CHALLENGE),
+    jsonResponse({ code: 0, data: { biz_data: { id: 'file_quick_image', status: 'PENDING' } } }),
+    jsonResponse({
+      code: 0,
+      data: { biz_data: { files: [{ id: 'file_quick_image', status: 'CONTENT_EMPTY' }] } },
+    }),
+  )
+  const quickImage = await adapter(quickImageSession, UPLOAD_POW_CHALLENGE).uploadAttachment({
+    uploadId: 'upload_quick_image',
+    name: 'quick-image.png',
+    mimeType: 'image/png',
+    bytes: new Uint8Array([1, 2, 3]).buffer,
+    mode: 'quick',
+  }, new AbortController().signal)
+  assert.equal(quickImage.fileId, 'file_quick_image')
+  assert.equal(quickImage.kind, 'image')
+  assert.equal(quickImageSession.calls.length, 3)
+  assert.match(quickImageSession.calls[2]?.url ?? '', /\/file\/fetch_files\?file_ids=file_quick_image$/)
+
+  const imageSession = new FakeSession()
+  imageSession.responses.push(
+    powChallengeResponse(UPLOAD_POW_CHALLENGE),
+    jsonResponse({ code: 0, data: { biz_data: { id: 'file_source', status: 'PENDING' } } }),
+    jsonResponse({ code: 0, data: { biz_data: { id: 'file_vision' } } }),
+    jsonResponse({
+      code: 0,
+      data: { biz_data: { files: [{ id: 'file_vision', status: 'COMPLETED' }] } },
+    }),
+  )
+  const image = await adapter(imageSession, UPLOAD_POW_CHALLENGE).uploadAttachment({
+    uploadId: 'upload_image',
+    name: 'image.png',
+    mimeType: 'image/png',
+    bytes: new Uint8Array([1, 2, 3]).buffer,
+    mode: 'vision',
+  }, new AbortController().signal)
+  assert.equal(image.fileId, 'file_vision')
+  assert.equal(image.kind, 'image')
+  assert.match(imageSession.calls[2]?.url ?? '', /\/file\/fork_file_task$/)
+  assert.deepEqual(JSON.parse(String(imageSession.calls[2]?.init.body)), {
+    file_id: 'file_source',
+    to_model_type: 'vision',
+  })
+  await assert.rejects(
+    adapter(new FakeSession(), UPLOAD_POW_CHALLENGE).uploadAttachment({
+      uploadId: 'upload_blocked',
+      name: 'blocked.txt',
+      mimeType: 'text/plain',
+      bytes: new Uint8Array([1]).buffer,
+      mode: 'expert',
+    }, new AbortController().signal),
+    /专家模式/,
+  )
+})
+
+test('adapter aborts upload polling without waiting for the next interval', async () => {
+  const session = new FakeSession()
+  session.responses.push(
+    powChallengeResponse(UPLOAD_POW_CHALLENGE),
+    jsonResponse({ code: 0, data: { biz_data: { id: 'file_pending' } } }),
+    jsonResponse({
+      code: 0,
+      data: { biz_data: { files: [{ id: 'file_pending', status: 'PENDING' }] } },
+    }),
+  )
+  const abort = new AbortController()
+  const uploading = adapter(session, UPLOAD_POW_CHALLENGE).uploadAttachment({
+    uploadId: 'upload_pending',
+    name: 'pending.txt',
+    mimeType: 'text/plain',
+    bytes: new Uint8Array([1]).buffer,
+    mode: 'quick',
+  }, abort.signal)
+  await new Promise<void>(resolve => { setImmediate(resolve) })
+  assert.equal(session.calls.length, 3)
+  assert.equal(session.calls.every(call => call.init.signal === abort.signal), true)
+
+  abort.abort()
+
+  await assert.rejects(uploading, { name: 'AbortError' })
 })
 
 test('adapter edits an existing user message through the official streaming endpoint', async () => {
@@ -363,6 +601,7 @@ test('adapter edits an existing user message through the official streaming endp
     1001,
     'Edited question',
     { thinkingEnabled: true, searchEnabled: false },
+    undefined,
     new AbortController().signal,
     event => events.push(event),
   )
@@ -386,6 +625,93 @@ test('adapter edits an existing user message through the official streaming endp
   assert.equal(
     JSON.parse(Buffer.from(headers['x-ds-pow-response'] ?? '', 'base64').toString('utf8')).target_path,
     '/api/v0/chat/edit_message',
+  )
+})
+
+test('adapter recognizes historical images and loads the official signed preview URL', async () => {
+  const session = new FakeSession()
+  session.responses.push(jsonResponse({
+    code: 0,
+    data: {
+      biz_data: {
+        chat_session: { id: 'session_image', title: 'Image fixture' },
+        chat_messages: [{
+          message_id: 1,
+          role: 'USER',
+          fragments: [
+            {
+              type: 'FILE',
+              content: {
+                id: 'file_image',
+                file_name: 'image.png',
+                file_size: 38_000,
+                state: 'signed preview state',
+              },
+            },
+            { type: 'REQUEST', content: 'Describe this image' },
+          ],
+        }],
+      },
+    },
+  }))
+  const client = adapter(session)
+  const fetched = await client.getConversation('session_image')
+  const attachment = fetched.detail.messages[0]?.attachments?.[0]
+  assert.equal(attachment?.kind, 'image')
+  assert.equal(attachment?.mimeType, 'image/png')
+  const previewUrl = new URL(attachment?.previewUrl ?? '')
+  assert.equal(previewUrl.origin, 'https://files.deepseeksvc.com')
+  assert.equal(previewUrl.searchParams.get('file_id'), 'file_image')
+  assert.equal(previewUrl.searchParams.get('state'), 'signed preview state')
+  assert.equal(previewUrl.searchParams.get('ty'), 'p')
+
+  session.responses.push(new Response(new Uint8Array([137, 80, 78, 71]), {
+    headers: { 'content-type': 'image/png', 'content-length': '4' },
+  }))
+  const preview = await client.getAttachmentPreview('file_image')
+  assert.equal(preview.mimeType, 'image/png')
+  assert.equal(preview.bytes.byteLength, 4)
+  assert.equal(session.calls[1]?.url, previewUrl.toString())
+})
+
+test('adapter regenerates an assistant message with the official payload and completion PoW target', async () => {
+  const session = new FakeSession()
+  session.responses.push(
+    powChallengeResponse(),
+    streamResponse([
+      'data: {"p":"response/content","o":"APPEND","v":"regenerated"}\n\n',
+      'data: {"p":"response/status","o":"SET","v":"FINISHED"}\n\n',
+    ]),
+  )
+  const events: unknown[] = []
+
+  await adapter(session).regenerateMessage(
+    'session_1',
+    1002,
+    { thinkingEnabled: false, searchEnabled: true },
+    new AbortController().signal,
+    event => events.push(event),
+  )
+
+  assert.deepEqual(JSON.parse(String(session.calls[0]?.init.body)), {
+    target_path: '/api/v0/chat/completion',
+  })
+  assert.match(session.calls[1]?.url ?? '', /\/chat\/regenerate$/)
+  assert.deepEqual(JSON.parse(String(session.calls[1]?.init.body)), {
+    chat_session_id: 'session_1',
+    child_message_id: 1002,
+    search_enabled: true,
+    thinking_enabled: false,
+    user_options: null,
+  })
+  assert.deepEqual(events, [
+    { type: 'content', delta: 'regenerated' },
+    { type: 'done' },
+  ])
+  const headers = session.calls[1]?.init.headers as Record<string, string>
+  assert.equal(
+    JSON.parse(Buffer.from(headers['x-ds-pow-response'] ?? '', 'base64').toString('utf8')).target_path,
+    '/api/v0/chat/completion',
   )
 })
 
@@ -414,6 +740,8 @@ test('adapter rejects an unsupported PoW challenge before completion', async () 
       1002,
       '[fixture prompt]',
       { thinkingEnabled: false, searchEnabled: false },
+      'quick',
+      [],
       new AbortController().signal,
       () => {},
     ),
@@ -437,6 +765,8 @@ test('adapter accepts compatible mislabeled completion streams and parses JSON e
     1002,
     '[fixture prompt]',
     { thinkingEnabled: false, searchEnabled: false },
+    'quick',
+    [],
     new AbortController().signal,
     event => events.push(event),
   )
@@ -456,6 +786,8 @@ test('adapter accepts compatible mislabeled completion streams and parses JSON e
       1002,
       '[fixture prompt]',
       { thinkingEnabled: false, searchEnabled: false },
+      'quick',
+      [],
       new AbortController().signal,
       () => {},
     ),
@@ -480,6 +812,8 @@ test('adapter rejects a completion stream that closes without an explicit termin
       1002,
       '[fixture prompt]',
       { thinkingEnabled: false, searchEnabled: false },
+      'quick',
+      [],
       new AbortController().signal,
       event => events.push(event),
     ),

@@ -13,6 +13,16 @@
           "role": "USER",
           "fragments": [
             {
+              "id": "fragment_file",
+              "type": "FILE",
+              "content": {
+                "id": "file_fixture",
+                "file_name": "notes.txt",
+                "file_size": 321,
+                "is_image": false
+              }
+            },
+            {
               "id": "fragment_user",
               "type": "REQUEST",
               "content": "[fixture user text]"

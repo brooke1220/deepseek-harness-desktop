@@ -1,17 +1,23 @@
 import type { Session } from 'electron'
-import type {
-  ChatMessage,
-  ChatOptions,
-  ChatSource,
-  ConversationDetail,
-  ConversationPage,
-  ConversationSummary,
+import {
+  projectChatMessages,
+  type AttachmentPreviewData,
+  type ChatAttachment,
+  type ChatMessage,
+  type ChatOptions,
+  type ChatSource,
+  type ConversationDetail,
+  type ConversationMode,
+  type ConversationPage,
+  type ConversationSummary,
+  type UploadAttachmentRequest,
+  type UploadedAttachment,
 } from '../../shared/deepseek-chat'
 
 export const DEEPSEEK_CHAT_ORIGIN = 'https://chat.deepseek.com'
 export const DEEPSEEK_SIGN_IN_URL = `${DEEPSEEK_CHAT_ORIGIN}/sign_in`
 export const DEEPSEEK_API_BASE = `${DEEPSEEK_CHAT_ORIGIN}/api/v0`
-export const DEEPSEEK_PROTOCOL_REVISION = 'web-v0-2026-08-18.12'
+export const DEEPSEEK_PROTOCOL_REVISION = 'web-v0-2026-08-18.21'
 
 export class DeepSeekAuthError extends Error {}
 export class DeepSeekRateLimitError extends Error {}
@@ -46,7 +52,7 @@ export interface DeepSeekPowChallenge {
   signature: string
   difficulty: number
   expireAt: number
-  targetPath: '/api/v0/chat/completion' | '/api/v0/chat/edit_message'
+  targetPath: '/api/v0/chat/completion' | '/api/v0/chat/edit_message' | '/api/v0/file/upload_file'
 }
 
 export type SolveDeepSeekPow = (
@@ -189,6 +195,36 @@ function powHeader(challenge: DeepSeekPowChallenge, answer: number): string {
   }), 'utf8').toString('base64')
 }
 
+function modelType(mode: ConversationMode): 'default' | 'expert' | 'vision' {
+  return mode === 'quick' ? 'default' : mode
+}
+
+function attachmentProcessingStatus(value: unknown): 'ready' | 'failed' | 'pending' {
+  const status = optionalString(value)?.toUpperCase()
+  if (status === 'SUCCESS'
+    || status === 'COMPLETED'
+    || status === 'CONTENT_EMPTY'
+    || status === 'READY'
+    || status === 'FINISHED') return 'ready'
+  if (status === 'FAILED' || status === 'ERROR' || status === 'PARSE_FAILED') return 'failed'
+  return 'pending'
+}
+
+function delay(milliseconds: number, signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted()
+  return new Promise((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      reject(signal.reason ?? new DOMException('The operation was aborted', 'AbortError'))
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, milliseconds)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 function timestamp(value: unknown): number {
   const raw = typeof value === 'number' ? value : Date.parse(String(value))
   if (!Number.isFinite(raw)) return Date.now()
@@ -207,6 +243,157 @@ function source(value: unknown): ChatSource {
     url,
     ...(optionalString(item.snippet) === undefined ? {} : { snippet: optionalString(item.snippet) }),
   }
+}
+
+function attachmentMimeType(name: string, value: unknown, image: boolean): string {
+  const explicit = optionalString(value)
+  if (explicit !== undefined) return explicit
+  const extension = name.toLowerCase().split('.').at(-1)
+  if (image) {
+    if (extension === 'jpg' || extension === 'jpeg') return 'image/jpeg'
+    if (extension === 'gif') return 'image/gif'
+    if (extension === 'webp') return 'image/webp'
+    return 'image/png'
+  }
+  if (extension === 'pdf') return 'application/pdf'
+  if (extension === 'json') return 'application/json'
+  if (extension === 'md') return 'text/markdown'
+  if (extension === 'txt' || extension === 'csv') return 'text/plain'
+  return 'application/octet-stream'
+}
+
+const IMAGE_EXTENSIONS = new Set(['avif', 'bmp', 'gif', 'heic', 'heif', 'jpeg', 'jpg', 'png', 'webp'])
+const ATTACHMENT_PREVIEW_KEYS = new Set([
+  'content_url', 'download_url', 'file_url', 'image_url', 'object_url', 'preview_url',
+  'raw_url', 'signed_url', 'src', 'thumbnail_url', 'url',
+])
+
+function isImageFileName(name: string): boolean {
+  return IMAGE_EXTENSIONS.has(name.toLowerCase().split('.').at(-1) ?? '')
+}
+
+function normalizedAttachmentPreviewUrl(value: string): string | undefined {
+  if (value.startsWith('data:image/')) return value
+  try {
+    const parsed = new URL(value, DEEPSEEK_CHAT_ORIGIN)
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.toString() : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function attachmentPreviewUrl(value: unknown, depth = 0): string | undefined {
+  if (depth >= 5 || value === null || value === undefined) return undefined
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const candidate = attachmentPreviewUrl(item, depth + 1)
+      if (candidate !== undefined) return candidate
+    }
+    return undefined
+  }
+  if (typeof value !== 'object') return undefined
+  const item = value as Record<string, unknown>
+  for (const [key, raw] of Object.entries(item)) {
+    if (!ATTACHMENT_PREVIEW_KEYS.has(key.toLowerCase()) || typeof raw !== 'string') continue
+    const candidate = normalizedAttachmentPreviewUrl(raw)
+    if (candidate !== undefined) return candidate
+  }
+  for (const raw of Object.values(item)) {
+    if (typeof raw !== 'object' || raw === null) continue
+    const candidate = attachmentPreviewUrl(raw, depth + 1)
+    if (candidate !== undefined) return candidate
+  }
+  return undefined
+}
+
+function deepSeekImagePreviewUrl(
+  item: Readonly<Record<string, unknown>>,
+  fileId: string | undefined,
+): string | undefined {
+  if (fileId === undefined) return undefined
+  const state = optionalString(item.state)
+    ?? optionalString(item.file_state)
+    ?? optionalString(item.preview_state)
+  if (state === undefined) return undefined
+  const url = new URL('https://files.deepseeksvc.com/api/file')
+  url.searchParams.set('file_id', fileId)
+  url.searchParams.set('state', state)
+  url.searchParams.set('ty', 'p')
+  return url.toString()
+}
+
+function chatAttachment(value: unknown, index: number): ChatAttachment | undefined {
+  const item = record(value, `message attachment[${index}]`)
+  const fileId = optionalString(item.id) ?? optionalString(item.file_id)
+  const name = optionalString(item.file_name) ?? optionalString(item.name)
+  if (name === undefined) return undefined
+  const rawSize = item.file_size ?? item.size
+  const size = typeof rawSize === 'number' && Number.isFinite(rawSize) && rawSize >= 0 ? rawSize : 0
+  const image = item.is_image === true
+    || optionalString(item.model_kind)?.toUpperCase() === 'VISION'
+    || optionalString(item.mime_type)?.startsWith('image/') === true
+    || optionalString(item.content_type)?.startsWith('image/') === true
+    || isImageFileName(name)
+  const previewUrl = attachmentPreviewUrl(item) ?? (image ? deepSeekImagePreviewUrl(item, fileId) : undefined)
+  return {
+    id: fileId ?? `history-file-${index}-${name}`,
+    ...(fileId === undefined ? {} : { fileId }),
+    name,
+    mimeType: attachmentMimeType(name, item.mime_type ?? item.content_type, image),
+    size,
+    kind: image ? 'image' : 'file',
+    ...(previewUrl === undefined ? {} : { previewUrl }),
+  }
+}
+
+function structuredText(value: unknown, depth = 0): string | undefined {
+  if (typeof value === 'string') return value
+  if (depth >= 8 || value === null || value === undefined) return undefined
+  if (Array.isArray(value)) {
+    const parts = value.flatMap(item => {
+      const text = structuredText(item, depth + 1)
+      return text === undefined ? [] : [text]
+    })
+    return parts.length === 0 ? undefined : parts.join('')
+  }
+  if (typeof value !== 'object') return undefined
+  const item = value as Record<string, unknown>
+  for (const key of ['text', 'content', 'value'] as const) {
+    const text = structuredText(item[key], depth + 1)
+    if (text !== undefined) return text
+  }
+  return undefined
+}
+
+function nestedChatAttachments(value: unknown): ChatAttachment[] {
+  const attachments: ChatAttachment[] = []
+  const keys = new Set([
+    'files', 'file', 'ref_files', 'ref_file', 'attachments', 'attachment',
+    'reference_files', 'content', 'parts', 'items',
+  ])
+  const visit = (candidate: unknown, depth: number): void => {
+    if (depth >= 8 || candidate === null || candidate === undefined) return
+    if (Array.isArray(candidate)) {
+      candidate.forEach(item => { visit(item, depth + 1) })
+      return
+    }
+    if (typeof candidate !== 'object') return
+    const item = candidate as Record<string, unknown>
+    const name = optionalString(item.file_name) ?? optionalString(item.name)
+    const fileId = optionalString(item.id) ?? optionalString(item.file_id)
+    const mimeType = optionalString(item.mime_type) ?? optionalString(item.content_type)
+    if (name !== undefined && (fileId !== undefined || mimeType !== undefined || item.is_image === true)) {
+      const parsed = chatAttachment(item, attachments.length)
+      if (parsed !== undefined && !attachments.some(existing => existing.id === parsed.id)) {
+        attachments.push(parsed)
+      }
+    }
+    for (const [key, child] of Object.entries(item)) {
+      if (keys.has(key)) visit(child, depth + 1)
+    }
+  }
+  visit(value, 0)
+  return attachments
 }
 
 interface ParsedMessageFragments {
@@ -235,11 +422,8 @@ function messageFragments(
       fragment.type,
       `message[${index}].fragments[${fragmentIndex}].type`,
     )
-    const text = string(
-      fragment.content,
-      `message[${index}].fragments[${fragmentIndex}].content`,
-    )
-    if (type === 'TIP') return
+    if (type === 'TIP' || type === 'FILE') return
+    const text = structuredText(fragment.content) ?? ''
     if (type === 'REQUEST' && role === 'user') {
       content.push(text)
       return
@@ -267,7 +451,10 @@ function messageFragments(
   }
 }
 
-function message(value: unknown, index: number): { detail: ChatMessage; wireId: WireMessageId } {
+function message(
+  value: unknown,
+  index: number,
+): { detail: ChatMessage; hasParentId: boolean; wireId: WireMessageId } {
   const item = record(value, `message[${index}]`)
   const rawRole = string(item.role, `message[${index}].role`)
   const role = rawRole.toLowerCase()
@@ -278,28 +465,109 @@ function message(value: unknown, index: number): { detail: ChatMessage; wireId: 
   }
   const sourcesValue = item.search_results ?? item.sources
   const sources = Array.isArray(sourcesValue) ? sourcesValue.map(source) : undefined
+  const attachmentsValue = item.files ?? item.ref_files ?? item.attachments ?? item.reference_files
+  const directAttachments = Array.isArray(attachmentsValue)
+    ? attachmentsValue.flatMap((value, attachmentIndex) => {
+      const parsed = chatAttachment(value, attachmentIndex)
+      return parsed === undefined ? [] : [parsed]
+    })
+    : []
+  const attachments = [...directAttachments, ...nestedChatAttachments(item.fragments)]
+    .filter((attachment, attachmentIndex, all) => (
+      all.findIndex(candidate => candidate.id === attachment.id) === attachmentIndex
+    ))
   const wireId = messageId(item.message_id ?? item.id, `message[${index}].message_id`)
+  const hasParentId = Object.hasOwn(item, 'parent_id') || Object.hasOwn(item, 'parent_message_id')
+  const rawParentId = Object.hasOwn(item, 'parent_id') ? item.parent_id : item.parent_message_id
+  const parentId = rawParentId === null
+    ? null
+    : hasParentId
+      ? String(messageId(rawParentId, `message[${index}].parent_id`))
+      : undefined
   const fragments = messageFragments(item.fragments, index, role)
-  const content = optionalString(item.content) ?? fragments.content ?? ''
+  const content = structuredText(item.content) ?? fragments.content ?? ''
   const reasoning = optionalString(item.thinking_content) ?? fragments.reasoning
-  if (role === 'user' && content === '') {
+  if (role === 'user' && content === '' && attachments.length === 0) {
     throw new DeepSeekProtocolError(
       `message[${index}] user content is missing (${DEEPSEEK_PROTOCOL_REVISION})`,
     )
   }
   return {
     wireId,
+    hasParentId,
     detail: {
       id: String(wireId),
       role,
+      ...(parentId === undefined ? {} : { parentId }),
       content,
       ...(reasoning === undefined ? {} : { reasoning }),
       ...(fragments.reasoningDurationSeconds === undefined
         ? {}
         : { reasoningDurationSeconds: fragments.reasoningDurationSeconds }),
       ...(sources === undefined || sources.length === 0 ? {} : { sources }),
+      ...(attachments.length === 0 ? {} : { attachments }),
       status: 'complete',
     },
+  }
+}
+
+function validateMessageTree(messages: readonly ChatMessage[]): void {
+  const byId = new Map<string, ChatMessage>()
+  for (const item of messages) {
+    if (byId.has(item.id)) {
+      throw new DeepSeekProtocolError(
+        `chat_messages contains duplicate id ${JSON.stringify(item.id)} (${DEEPSEEK_PROTOCOL_REVISION})`,
+      )
+    }
+    byId.set(item.id, item)
+  }
+
+  for (const item of messages) {
+    if (item.parentId === undefined) {
+      throw new DeepSeekProtocolError(
+        `chat_messages has incomplete parent ids (${DEEPSEEK_PROTOCOL_REVISION})`,
+      )
+    }
+    if (item.parentId === item.id) {
+      throw new DeepSeekProtocolError(
+        `chat_messages contains self-parent ${JSON.stringify(item.id)} (${DEEPSEEK_PROTOCOL_REVISION})`,
+      )
+    }
+    if (item.parentId !== null && !byId.has(item.parentId)) {
+      throw new DeepSeekProtocolError(
+        `chat_messages references missing parent ${JSON.stringify(item.parentId)} (${DEEPSEEK_PROTOCOL_REVISION})`,
+      )
+    }
+  }
+
+  const resolved = new Set<string>()
+  for (const item of messages) {
+    const path: string[] = []
+    const visiting = new Set<string>()
+    let current = item
+    while (!resolved.has(current.id)) {
+      if (visiting.has(current.id)) {
+        throw new DeepSeekProtocolError(
+          `chat_messages contains a parent cycle (${DEEPSEEK_PROTOCOL_REVISION})`,
+        )
+      }
+      visiting.add(current.id)
+      path.push(current.id)
+      if (current.parentId === null) break
+      if (current.parentId === undefined) {
+        throw new DeepSeekProtocolError(
+          `chat_messages has incomplete parent ids (${DEEPSEEK_PROTOCOL_REVISION})`,
+        )
+      }
+      const parent = byId.get(current.parentId)
+      if (parent === undefined) {
+        throw new DeepSeekProtocolError(
+          `chat_messages references missing parent ${JSON.stringify(current.parentId)} (${DEEPSEEK_PROTOCOL_REVISION})`,
+        )
+      }
+      current = parent
+    }
+    for (const id of path) resolved.add(id)
   }
 }
 
@@ -391,10 +659,10 @@ export class CompletionDecoder {
   public push(frame: SseFrame): CompletionDelta[] {
     if (this.complete) return []
     if (frame.event === 'hint') return this.hint(frame.data)
+    if (frame.event === 'close') return this.finish()
     if (frame.event === 'ready'
       || frame.event === 'update_session'
-      || frame.event === 'title'
-      || frame.event === 'close') return []
+      || frame.event === 'title') return []
     if (frame.data === '[DONE]') return this.finish()
 
     const packet = this.jsonRecord(frame.data)
@@ -410,7 +678,7 @@ export class CompletionDecoder {
       }
     }
     if (!Object.hasOwn(packet, 'v')) {
-      throw new DeepSeekProtocolError(`completion packet is missing v (${DEEPSEEK_PROTOCOL_REVISION})`)
+      return []
     }
 
     if (this.currentPath === undefined) {
@@ -633,6 +901,8 @@ export function decodeCompletionFrame(data: string): CompletionDelta[] {
 }
 
 export class DeepSeekWebAdapter {
+  private readonly attachmentPreviewSources = new Map<string, string>()
+
   public constructor(
     private readonly browserSession: Session,
     private readonly getAuthHeaders: () => AuthHeaders,
@@ -669,13 +939,44 @@ export class DeepSeekWebAdapter {
     }
     const chatSession = record(data.chat_session, 'chat_session')
     const parsedMessages = messages.map(message)
+    const messagesWithParents = parsedMessages.filter(item => item.hasParentId).length
+    if (messagesWithParents !== 0 && messagesWithParents !== parsedMessages.length) {
+      throw new DeepSeekProtocolError(
+        `chat_messages has incomplete parent ids (${DEEPSEEK_PROTOCOL_REVISION})`,
+      )
+    }
+    const messageTree = parsedMessages.map(item => item.detail)
+    for (const item of messageTree) {
+      for (const attachment of item.attachments ?? []) {
+        if (attachment.fileId !== undefined && attachment.previewUrl !== undefined) {
+          this.attachmentPreviewSources.set(attachment.fileId, attachment.previewUrl)
+        }
+      }
+    }
+    if (messagesWithParents === parsedMessages.length && messageTree.length > 0) {
+      validateMessageTree(messageTree)
+    }
+    const projectedMessages = messagesWithParents === parsedMessages.length
+      ? projectChatMessages(messageTree)
+      : messageTree
+    const lastMessage = projectedMessages.at(-1)
+    const lastWireId = lastMessage === undefined
+      ? null
+      : parsedMessages.find(item => item.detail.id === lastMessage.id)?.wireId ?? null
     return {
       detail: {
         id: optionalString(chatSession.id) ?? conversationId,
         title: optionalString(chatSession.title) ?? '新对话',
-        messages: parsedMessages.map(item => item.detail),
+        mode: (() => {
+          const value = optionalString(chatSession.model_type)
+          return value === 'expert' || value === 'vision' ? value : 'quick'
+        })(),
+        messages: projectedMessages,
+        ...(messagesWithParents === parsedMessages.length && messageTree.length > 0
+          ? { messageTree }
+          : {}),
       },
-      lastMessageId: parsedMessages.at(-1)?.wireId ?? null,
+      lastMessageId: lastWireId,
     }
   }
 
@@ -689,6 +990,61 @@ export class DeepSeekWebAdapter {
       id: string(chatSession.id, 'created chat_session.id'),
       title: optionalString(chatSession.title) ?? '新对话',
       updatedAt: Date.now(),
+    }
+  }
+
+  public async getAttachmentPreview(
+    fileId: string,
+    signal?: AbortSignal,
+  ): Promise<AttachmentPreviewData> {
+    let sourceUrl = this.attachmentPreviewSources.get(fileId)
+    let mimeType: string | undefined
+    if (sourceUrl === undefined) {
+      const query = new URLSearchParams({ file_ids: fileId })
+      const fetched = bizData(await this.json(`/file/fetch_files?${query.toString()}`, { signal }))
+      if (!Array.isArray(fetched.files)) {
+        throw new DeepSeekProtocolError(`preview files is not an array (${DEEPSEEK_PROTOCOL_REVISION})`)
+      }
+      const rawFile = fetched.files
+        .map((value, index) => record(value, `preview files[${index}]`))
+        .find(value => value.id === fileId || value.file_id === fileId)
+      if (rawFile === undefined) throw new DeepSeekRequestError('找不到这个附件', 404)
+      const parsed = chatAttachment(rawFile, 0)
+      sourceUrl = attachmentPreviewUrl(rawFile)
+      mimeType = parsed?.mimeType
+      if (sourceUrl !== undefined) this.attachmentPreviewSources.set(fileId, sourceUrl)
+    }
+    if (sourceUrl === undefined) throw new DeepSeekRequestError('DeepSeek 未提供这个文件的预览地址', 404)
+
+    const parsedUrl = normalizedAttachmentPreviewUrl(sourceUrl)
+    if (parsedUrl === undefined) throw new DeepSeekRequestError('附件预览地址无效', 400)
+    const url = new URL(parsedUrl)
+    const deepSeekHost = url.hostname === 'deepseek.com' || url.hostname.endsWith('.deepseek.com')
+    const response = await this.browserSession.fetch(parsedUrl, {
+      credentials: deepSeekHost ? 'include' : 'omit',
+      signal,
+      headers: {
+        accept: 'image/*',
+        referer: `${DEEPSEEK_CHAT_ORIGIN}/`,
+        ...(deepSeekHost ? this.getAuthHeaders() : {}),
+      },
+    })
+    if (!response.ok) {
+      throw new DeepSeekRequestError(`附件预览加载失败（HTTP ${response.status}）`, response.status)
+    }
+    const declaredSize = Number(response.headers.get('content-length'))
+    if (Number.isFinite(declaredSize) && declaredSize > 100 * 1024 * 1024) {
+      throw new DeepSeekRequestError('附件预览超过 100 MB', 413)
+    }
+    const bytes = await response.arrayBuffer()
+    if (bytes.byteLength > 100 * 1024 * 1024) {
+      throw new DeepSeekRequestError('附件预览超过 100 MB', 413)
+    }
+    return {
+      bytes,
+      mimeType: response.headers.get('content-type')?.split(';', 1)[0]
+        || mimeType
+        || 'application/octet-stream',
     }
   }
 
@@ -711,15 +1067,17 @@ export class DeepSeekWebAdapter {
     parentMessageId: WireMessageId | null,
     prompt: string,
     options: ChatOptions,
+    mode: ConversationMode,
+    refFileIds: readonly string[],
     signal: AbortSignal,
     onDelta: (event: CompletionDelta) => void,
   ): Promise<void> {
     await this.streamCompletion('/chat/completion', {
       chat_session_id: conversationId,
       parent_message_id: parentMessageId,
-      model_type: parentMessageId === null ? 'default' : null,
+      model_type: parentMessageId === null ? modelType(mode) : null,
       prompt,
-      ref_file_ids: [],
+      ref_file_ids: [...refFileIds],
       thinking_enabled: options.thinkingEnabled,
       search_enabled: options.searchEnabled,
       action: null,
@@ -727,11 +1085,86 @@ export class DeepSeekWebAdapter {
     }, signal, onDelta)
   }
 
+  public async uploadAttachment(
+    request: UploadAttachmentRequest,
+    signal: AbortSignal,
+  ): Promise<UploadedAttachment> {
+    const isImage = request.mimeType.startsWith('image/')
+    if (request.mode === 'expert') throw new Error('专家模式暂不支持文件上传')
+
+    const targetPath = '/api/v0/file/upload_file' as const
+    const challengeData = bizData(await this.json('/chat/create_pow_challenge', {
+      method: 'POST',
+      body: JSON.stringify({ target_path: targetPath }),
+      signal,
+    }))
+    const challenge = powChallenge(challengeData.challenge, targetPath)
+    const answer = await this.solvePow(challenge, signal)
+    const form = new FormData()
+    form.append('file', new Blob([request.bytes], { type: request.mimeType }), request.name)
+    const uploaded = bizData(await this.json('/file/upload_file', {
+      method: 'POST',
+      body: form,
+      headers: { 'x-ds-pow-response': powHeader(challenge, answer) },
+      signal,
+    }))
+    let fileId = string(uploaded.id, 'uploaded file.id')
+    let processingStatus = attachmentProcessingStatus(uploaded.status)
+    if (processingStatus === 'failed') {
+      throw new DeepSeekRequestError(`DeepSeek 无法解析文件 ${request.name}`, 422)
+    }
+
+    if (isImage && request.mode === 'vision') {
+      const forked = bizData(await this.json('/file/fork_file_task', {
+        method: 'POST',
+        body: JSON.stringify({ file_id: fileId, to_model_type: 'vision' }),
+        signal,
+      }))
+      const forkedId = optionalString(forked.id) ?? optionalString(forked.file_id)
+      if (forkedId === undefined) {
+        throw new DeepSeekProtocolError(`forked file is missing id (${DEEPSEEK_PROTOCOL_REVISION})`)
+      }
+      fileId = forkedId
+      processingStatus = attachmentProcessingStatus(forked.status)
+      if (processingStatus === 'failed') {
+        throw new DeepSeekRequestError(`DeepSeek 无法解析文件 ${request.name}`, 422)
+      }
+    }
+
+    const result = (): UploadedAttachment => ({
+      fileId,
+      name: request.name,
+      mimeType: request.mimeType,
+      size: request.bytes.byteLength,
+      kind: isImage ? 'image' : 'file',
+    })
+    if (processingStatus === 'ready') return result()
+
+    for (let attempt = 0; attempt < 45; attempt += 1) {
+      const query = new URLSearchParams({ file_ids: fileId })
+      const fetched = bizData(await this.json(`/file/fetch_files?${query.toString()}`, { signal }))
+      if (!Array.isArray(fetched.files)) {
+        throw new DeepSeekProtocolError(`uploaded files is not an array (${DEEPSEEK_PROTOCOL_REVISION})`)
+      }
+      const file = fetched.files
+        .map((value, index) => record(value, `uploaded files[${index}]`))
+        .find(value => value.id === fileId || value.file_id === fileId)
+      const status = attachmentProcessingStatus(file?.status)
+      if (status === 'ready') return result()
+      if (status === 'failed') {
+        throw new DeepSeekRequestError(`DeepSeek 无法解析文件 ${request.name}`, 422)
+      }
+      if (attempt < 44) await delay(Math.min(250 * (2 ** attempt), 1_000), signal)
+    }
+    throw new DeepSeekRequestError(`文件 ${request.name} 处理超时`, 408)
+  }
+
   public async editMessage(
     conversationId: string,
     messageId: WireMessageId,
     prompt: string,
     options: ChatOptions,
+    refFileIds: readonly string[] | undefined,
     signal: AbortSignal,
     onDelta: (event: CompletionDelta) => void,
   ): Promise<void> {
@@ -739,13 +1172,30 @@ export class DeepSeekWebAdapter {
       chat_session_id: conversationId,
       message_id: messageId,
       prompt,
+      ...(refFileIds === undefined ? {} : { ref_file_ids: [...refFileIds] }),
       search_enabled: options.searchEnabled,
       thinking_enabled: options.thinkingEnabled,
     }, signal, onDelta)
   }
 
+  public async regenerateMessage(
+    conversationId: string,
+    childMessageId: WireMessageId,
+    options: ChatOptions,
+    signal: AbortSignal,
+    onDelta: (event: CompletionDelta) => void,
+  ): Promise<void> {
+    await this.streamCompletion('/chat/regenerate', {
+      chat_session_id: conversationId,
+      child_message_id: childMessageId,
+      search_enabled: options.searchEnabled,
+      thinking_enabled: options.thinkingEnabled,
+      user_options: null,
+    }, signal, onDelta)
+  }
+
   private async streamCompletion(
-    path: '/chat/completion' | '/chat/edit_message',
+    path: '/chat/completion' | '/chat/edit_message' | '/chat/regenerate',
     body: Readonly<Record<string, unknown>>,
     signal: AbortSignal,
     onDelta: (event: CompletionDelta) => void,
@@ -859,7 +1309,7 @@ export class DeepSeekWebAdapter {
       credentials: 'include',
       headers: {
         accept,
-        ...(init.body === undefined ? {} : { 'content-type': 'application/json' }),
+        ...(typeof init.body === 'string' ? { 'content-type': 'application/json' } : {}),
         origin: DEEPSEEK_CHAT_ORIGIN,
         referer: `${DEEPSEEK_CHAT_ORIGIN}/`,
         ...this.getAuthHeaders(),

@@ -6,9 +6,11 @@ import {
   validateCursor,
   validateEditMessageRequest,
   validateId,
+  validateRegenerateMessageRequest,
   validateSendRequest,
   validateTitle,
   validateUiState,
+  validateUploadAttachmentRequest,
 } from './ipc-validation'
 
 function assertHarnessSender(event: IpcMainInvokeEvent, harnessUrl: string | undefined): void {
@@ -40,11 +42,23 @@ export function registerDeepSeekChatIpc(
     service.getConversation(validateId(value, '对话 ID'))
   ))
   handle(DEEPSEEK_CHAT_IPC.createConversation, () => service.createConversation())
+  handle(DEEPSEEK_CHAT_IPC.getAttachmentPreview, (_event, value: unknown) => (
+    service.getAttachmentPreview(validateId(value, '文件 ID'))
+  ))
+  handle(DEEPSEEK_CHAT_IPC.uploadAttachment, (_event, value: unknown) => (
+    service.uploadAttachment(validateUploadAttachmentRequest(value))
+  ))
+  handle(DEEPSEEK_CHAT_IPC.cancelAttachmentUpload, (_event, value: unknown) => (
+    service.cancelAttachmentUpload(validateId(value, '上传 ID'))
+  ))
   handle(DEEPSEEK_CHAT_IPC.sendMessage, (_event, value: unknown) => (
     service.sendMessage(validateSendRequest(value))
   ))
   handle(DEEPSEEK_CHAT_IPC.editMessage, (_event, value: unknown) => (
     service.editMessage(validateEditMessageRequest(value))
+  ))
+  handle(DEEPSEEK_CHAT_IPC.regenerateMessage, (_event, value: unknown) => (
+    service.regenerateMessage(validateRegenerateMessageRequest(value))
   ))
   handle(DEEPSEEK_CHAT_IPC.stopGeneration, (_event, value: unknown) => (
     service.stopGeneration(validateId(value, '请求 ID'))

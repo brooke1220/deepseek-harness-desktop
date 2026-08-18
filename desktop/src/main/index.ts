@@ -29,6 +29,7 @@ let chatService: DeepSeekChatService | undefined
 let tray: Tray | undefined
 let isQuitting = false
 let activeHarnessUrl: string | undefined
+let lastHarnessStatus: HarnessStatus | undefined
 
 function rendererEntry(): string {
   return join(__dirname, '../renderer/index.html')
@@ -79,7 +80,7 @@ function createWindow(): BrowserWindow {
     }
   })
 
-  const status = controller?.getStatus()
+  const status = lastHarnessStatus ?? controller?.getStatus()
   if (status?.state === 'ready' && status.url !== undefined) {
     activeHarnessUrl = status.url
     void browserWindow.loadURL(status.url)
@@ -127,6 +128,7 @@ function installTray(): void {
 }
 
 function publishStatus(status: HarnessStatus): void {
+  lastHarnessStatus = { ...status }
   const browserWindow = window
   if (browserWindow === undefined || browserWindow.isDestroyed()) return
 
@@ -161,30 +163,44 @@ function resolveNodeBinary(): string {
 }
 
 async function bootHarness(): Promise<void> {
-  const harnessDir = resolveHarnessDir(app.getAppPath(), process.resourcesPath)
-  const recentMenuPluginDir = resolveRecentMenuPluginDir(app.getAppPath(), process.resourcesPath)
+  const appPath = app.getAppPath()
+  let harnessDir = process.env.DSH_HARNESS_DIR
+    ?? (app.isPackaged ? join(process.resourcesPath, 'harness') : resolve(appPath, '../harness'))
   const homeDir = process.env.DSH_HOME ?? join(homedir(), '.dsh')
-  const workspaceDir = process.env.DSH_WORKSPACE_DIR
+  let workspaceDir = process.env.DSH_WORKSPACE_DIR
     ?? (app.isPackaged ? join(app.getPath('documents'), 'DeepSeek Workspace') : resolve(harnessDir, '..'))
-  mkdirSync(workspaceDir, { recursive: true })
-  controller = new HarnessController({
-    harnessDir,
-    recentMenuPluginDir,
-    homeDir,
-    workspaceDir,
-    nodeBinary: resolveNodeBinary(),
-    preferredPort: process.env.DSH_PORT === undefined ? undefined : Number(process.env.DSH_PORT),
-    onStatus: publishStatus,
-  })
+  publishStatus({ state: 'starting', harnessDir, homeDir, workspaceDir })
   try {
+    harnessDir = resolveHarnessDir(appPath, process.resourcesPath)
+    workspaceDir = process.env.DSH_WORKSPACE_DIR
+      ?? (app.isPackaged ? join(app.getPath('documents'), 'DeepSeek Workspace') : resolve(harnessDir, '..'))
+    const recentMenuPluginDir = resolveRecentMenuPluginDir(appPath, process.resourcesPath)
+    publishStatus({ state: 'starting', harnessDir, homeDir, workspaceDir })
+    mkdirSync(workspaceDir, { recursive: true })
+    controller = new HarnessController({
+      harnessDir,
+      recentMenuPluginDir,
+      homeDir,
+      workspaceDir,
+      nodeBinary: resolveNodeBinary(),
+      preferredPort: process.env.DSH_PORT === undefined ? undefined : Number(process.env.DSH_PORT),
+      onStatus: publishStatus,
+    })
     await controller.start()
-  } catch {
-    // The renderer receives the detailed error through the status event.
+  } catch (error) {
+    if (controller?.getStatus().state === 'error') return
+    publishStatus({
+      state: 'error',
+      harnessDir,
+      homeDir,
+      workspaceDir,
+      error: error instanceof Error ? error.message : String(error),
+    })
   }
 }
 
 function registerIpc(): void {
-  ipcMain.handle('harness:status', () => controller?.getStatus())
+  ipcMain.handle('harness:status', () => lastHarnessStatus ?? controller?.getStatus())
 }
 
 function publishChatEvent(event: DesktopChatEvent): void {

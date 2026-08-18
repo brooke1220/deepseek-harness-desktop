@@ -8,6 +8,7 @@ import {
   useSyncExternalStore,
 } from 'react'
 import type {
+  ChatAttachment,
   ChatMessage,
   ChatSource,
   ConversationMode,
@@ -15,18 +16,17 @@ import type {
 import {
   Button,
   FishLogo,
-  IconAgentPresetOutline16,
   IconBrowseOutline16,
   IconCheckOutline16,
   IconChevronDownOutline14,
+  IconChevronLeftOutline14,
+  IconChevronRightOutline14,
+  IconCloseOutline16,
   IconCopyOutline16,
-  IconDislikeFill16,
-  IconDislikeOutline16,
   IconEditOutline16,
   IconEllipsisOutline16,
   IconGlobeOutline14,
-  IconLikeFill16,
-  IconLikeOutline16,
+  IconLoadingOutline16,
   IconPaperclipOutline16,
   IconRefreshOutline16,
   IconSendOutline16,
@@ -41,7 +41,11 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
-import { errorMessage, type ChatControllerSnapshot, type DesktopChatController } from './chat-controller'
+import {
+  errorMessage,
+  type ChatControllerSnapshot,
+  type DesktopChatController,
+} from './chat-controller'
 import { stripDeepSeekCitationMarkers } from './citation-markers'
 import css from './DeepSeekChat.module.css'
 
@@ -59,15 +63,205 @@ interface ConversationModeDefinition {
 
 const CONVERSATION_MODES = [
   { id: 'quick', label: '快速模式', available: true },
-  { id: 'expert', label: '专家模式', available: false },
-  { id: 'vision', label: '识图模式', available: false },
+  { id: 'expert', label: '专家模式', available: true },
+  { id: 'vision', label: '识图模式', available: true },
 ] as const satisfies readonly ConversationModeDefinition[]
 
-const DISLIKE_REASONS = ['有害/不安全', '虚假信息', '没有帮助', '其他'] as const
-type DislikeReason = typeof DISLIKE_REASONS[number]
+const USER_EDITOR_LINE_HEIGHT = 24
+const USER_EDITOR_MAX_LINES = 8
+const USER_EDITOR_MAX_HEIGHT = USER_EDITOR_LINE_HEIGHT * USER_EDITOR_MAX_LINES
+const TEXT_PREVIEW_LIMIT = 2 * 1024 * 1024
+const TEXT_PREVIEW_EXTENSIONS = new Set([
+  'c', 'cc', 'conf', 'cpp', 'css', 'csv', 'go', 'h', 'hpp', 'html', 'ini', 'java', 'js', 'json',
+  'jsx', 'log', 'md', 'mjs', 'properties', 'py', 'rb', 'rs', 'sh', 'sql', 'svg', 'toml', 'ts',
+  'tsx', 'txt', 'vue', 'xml', 'yaml', 'yml',
+])
+type AttachmentPreviewKind = 'audio' | 'browser' | 'image' | 'pdf' | 'text' | 'video'
 
 function conversationModeDefinition(mode: ConversationMode): ConversationModeDefinition {
   return CONVERSATION_MODES.find(candidate => candidate.id === mode) ?? CONVERSATION_MODES[0]
+}
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${Math.ceil(bytes / 1024)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(bytes < 10 * 1024 * 1024 ? 1 : 0)} MB`
+}
+
+function attachmentPreviewKind(attachment: ChatAttachment): AttachmentPreviewKind {
+  const mimeType = attachment.mimeType.toLowerCase()
+  if (mimeType.startsWith('image/')) return 'image'
+  if (mimeType.startsWith('video/')) return 'video'
+  if (mimeType.startsWith('audio/')) return 'audio'
+  if (mimeType === 'application/pdf' || attachment.name.toLowerCase().endsWith('.pdf')) return 'pdf'
+  const extension = attachment.name.toLowerCase().split('.').at(-1) ?? ''
+  if (mimeType.startsWith('text/')
+    || mimeType.includes('json')
+    || mimeType.includes('xml')
+    || TEXT_PREVIEW_EXTENSIONS.has(extension)) return 'text'
+  return 'browser'
+}
+
+function AttachmentPreview({
+  attachment,
+  onClose,
+}: {
+  attachment: ChatAttachment
+  onClose: () => void
+}) {
+  const kind = attachmentPreviewKind(attachment)
+  const [textPreview, setTextPreview] = useState<string | undefined>()
+  const [textPreviewError, setTextPreviewError] = useState(false)
+  const [textPreviewTruncated, setTextPreviewTruncated] = useState(false)
+
+  useEffect(() => {
+    if (kind !== 'text' || attachment.previewUrl === undefined) return
+    const abort = new AbortController()
+    setTextPreview(undefined)
+    setTextPreviewError(false)
+    setTextPreviewTruncated(false)
+    void fetch(attachment.previewUrl, { signal: abort.signal })
+      .then(async response => {
+        if (!response.ok) throw new Error('preview unavailable')
+        const source = await response.blob()
+        const truncated = source.size > TEXT_PREVIEW_LIMIT
+        const text = await source.slice(0, TEXT_PREVIEW_LIMIT).text()
+        if (abort.signal.aborted) return
+        setTextPreview(text)
+        setTextPreviewTruncated(truncated)
+      })
+      .catch(() => {
+        if (!abort.signal.aborted) setTextPreviewError(true)
+      })
+    return () => { abort.abort() }
+  }, [attachment.id, attachment.previewUrl, kind])
+
+  const previewUrl = attachment.previewUrl
+  return (
+    <Modal
+      open
+      title={attachment.name}
+      closeLabel="关闭预览"
+      className={css.attachmentPreviewDialog!}
+      headless
+      onClose={onClose}
+    >
+      <div className={css.attachmentPreviewHeader}>
+        <div>
+          <h2>{attachment.name}</h2>
+          <span>{formatFileSize(attachment.size)}</span>
+        </div>
+        <button type="button" aria-label="关闭预览" onClick={onClose}>
+          <IconCloseOutline16 size={18} />
+        </button>
+      </div>
+      <div className={css.attachmentPreviewBody} data-kind={kind}>
+        {kind === 'image' && <img src={previewUrl} alt={attachment.name} />}
+        {kind === 'video' && <video src={previewUrl} controls aria-label={attachment.name} />}
+        {kind === 'audio' && <audio src={previewUrl} controls aria-label={attachment.name} />}
+        {kind === 'pdf' && (
+          <iframe src={previewUrl} title={attachment.name} />
+        )}
+        {kind === 'browser' && (
+          <iframe src={previewUrl} title={attachment.name} sandbox="" />
+        )}
+        {kind === 'text' && textPreview === undefined && !textPreviewError && (
+          <div className={css.attachmentPreviewState}>正在加载预览</div>
+        )}
+        {kind === 'text' && textPreviewError && (
+          <div className={css.attachmentPreviewState}>无法预览此文件</div>
+        )}
+        {kind === 'text' && textPreview !== undefined && (
+          <div className={css.attachmentTextPreview}>
+            {textPreviewTruncated && <div className={css.attachmentPreviewNotice}>仅显示前 2 MB</div>}
+            <pre>{textPreview}</pre>
+          </div>
+        )}
+      </div>
+    </Modal>
+  )
+}
+
+function attachmentTypeLabel(attachment: ChatAttachment): string {
+  const extension = attachment.name.split('.').at(-1)?.toUpperCase()
+  const type = extension === undefined || extension === attachment.name.toUpperCase()
+    ? attachment.kind === 'image' ? '图片' : '文件'
+    : extension
+  return attachment.size > 0 ? `${type} ${formatFileSize(attachment.size)}` : type
+}
+
+function MessageAttachments({
+  attachments,
+  placement = 'message',
+  onRemove,
+}: {
+  attachments: ChatAttachment[]
+  placement?: 'message' | 'editor' | undefined
+  onRemove?: ((attachment: ChatAttachment) => void) | undefined
+}) {
+  const [previewAttachmentId, setPreviewAttachmentId] = useState<string | undefined>()
+  const previewAttachment = attachments.find(attachment => attachment.id === previewAttachmentId)
+  return (
+    <>
+      <div
+        className={css.messageAttachmentList}
+        data-placement={placement}
+        aria-label="消息附件"
+      >
+        {attachments.map(attachment => (
+          <div
+            key={attachment.id}
+            className={css.messageAttachmentCard}
+            data-kind={attachment.kind}
+            data-previewable={attachment.previewUrl !== undefined}
+            role={attachment.previewUrl === undefined ? undefined : 'button'}
+            tabIndex={attachment.previewUrl === undefined ? undefined : 0}
+            aria-label={attachment.previewUrl === undefined ? attachment.name : `预览 ${attachment.name}`}
+            onClick={() => {
+              if (attachment.previewUrl !== undefined) setPreviewAttachmentId(attachment.id)
+            }}
+            onKeyDown={event => {
+              if (attachment.previewUrl === undefined) return
+              if (event.key !== 'Enter' && event.key !== ' ') return
+              event.preventDefault()
+              setPreviewAttachmentId(attachment.id)
+            }}
+          >
+            {attachment.kind === 'image' && attachment.previewUrl !== undefined ? (
+              <img src={attachment.previewUrl} alt="" />
+            ) : (
+              <>
+                <span className={css.messageFileIcon} aria-hidden="true"><i /><i /><i /></span>
+                <span className={css.messageAttachmentInfo}>
+                  <strong>{attachment.name}</strong>
+                  <small>{attachmentTypeLabel(attachment)}</small>
+                </span>
+              </>
+            )}
+            {onRemove !== undefined && (
+              <button
+                type="button"
+                className={css.messageAttachmentRemove}
+                aria-label={`移除 ${attachment.name}`}
+                onClick={event => {
+                  event.stopPropagation()
+                  onRemove(attachment)
+                }}
+              >
+                <IconCloseOutline16 size={13} />
+              </button>
+            )}
+          </div>
+        ))}
+      </div>
+      {previewAttachment !== undefined && previewAttachment.previewUrl !== undefined && (
+        <AttachmentPreview
+          attachment={previewAttachment}
+          onClose={() => { setPreviewAttachmentId(undefined) }}
+        />
+      )}
+    </>
+  )
 }
 
 function ConversationModeIcon({ mode, size = 15 }: { mode: ConversationMode; size?: number | undefined }) {
@@ -80,7 +274,15 @@ function ConversationModeIcon({ mode, size = 15 }: { mode: ConversationMode; siz
       />
     )
   }
-  if (mode === 'expert') return <IconAgentPresetOutline16 size={size} />
+  if (mode === 'expert') {
+    return (
+      <span
+        className={css.expertModeIcon}
+        style={{ width: size, height: size * 0.8 }}
+        aria-hidden="true"
+      />
+    )
+  }
   return <IconBrowseOutline16 size={size} />
 }
 
@@ -196,38 +398,154 @@ function ActionButton({
   )
 }
 
+function BranchNavigator({
+  message,
+  controller,
+  disabled,
+}: {
+  message: ChatMessage
+  controller: DesktopChatController
+  disabled: boolean
+}) {
+  const index = message.branchIndex ?? 1
+  const count = message.branchCount ?? 1
+  if (count <= 1) return null
+  return (
+    <div className={css.branchNavigator} aria-label={`消息分支 ${index} / ${count}`}>
+      <button
+        type="button"
+        className={css.branchButton}
+        aria-label="上一个消息分支"
+        disabled={disabled || index <= 1}
+        onClick={() => { controller.selectMessageBranch(message.id, -1) }}
+      >
+        <IconChevronLeftOutline14 size={14} />
+      </button>
+      <span className={css.branchCounter}>{index} / {count}</span>
+      <button
+        type="button"
+        className={css.branchButton}
+        aria-label="下一个消息分支"
+        disabled={disabled || index >= count}
+        onClick={() => { controller.selectMessageBranch(message.id, 1) }}
+      >
+        <IconChevronRightOutline14 size={14} />
+      </button>
+    </div>
+  )
+}
+
 function UserMessageView({
   message,
   controller,
   actionsDisabled,
+  conversationMode,
 }: {
   message: ChatMessage
   controller: DesktopChatController
   actionsDisabled: boolean
+  conversationMode: ConversationMode
 }) {
   const { copied, copy } = useCopyAction()
   const [editing, setEditing] = useState(false)
   const [editValue, setEditValue] = useState(message.content)
   const [editPending, setEditPending] = useState(false)
+  const [editUploadPending, setEditUploadPending] = useState(false)
+  const [editError, setEditError] = useState<string | undefined>()
+  const [editAttachments, setEditAttachments] = useState<ChatAttachment[]>(message.attachments ?? [])
+  const editTextarea = useRef<HTMLTextAreaElement>(null)
+  const editFileInput = useRef<HTMLInputElement>(null)
+  const addedEditAttachments = useRef<ChatAttachment[]>([])
+
+  useEffect(() => () => {
+    controller.releaseAttachmentPreviews(addedEditAttachments.current)
+  }, [controller])
+
+  useLayoutEffect(() => {
+    if (!editing) return
+    const input = editTextarea.current
+    if (input === null) return
+    input.style.height = '0px'
+    const contentHeight = input.scrollHeight
+    input.style.height = `${Math.min(contentHeight, USER_EDITOR_MAX_HEIGHT)}px`
+    input.style.overflowY = contentHeight > USER_EDITOR_MAX_HEIGHT ? 'auto' : 'hidden'
+  }, [editing, editValue])
+
+  useLayoutEffect(() => {
+    if (!editing) return
+    const input = editTextarea.current
+    if (input === null) return
+    input.focus({ preventScroll: true })
+    input.setSelectionRange(input.value.length, input.value.length)
+  }, [editing])
 
   const submit = async (): Promise<void> => {
     const normalized = editValue.trim()
-    if (normalized === '' || editPending) return
+    if (normalized === '' || editPending || editUploadPending) return
     setEditPending(true)
+    setEditError(undefined)
     try {
-      await controller.editMessage(message.id, normalized)
+      await controller.editMessage(message.id, normalized, editAttachments)
+      controller.retainAttachmentPreviews(addedEditAttachments.current)
+      addedEditAttachments.current = []
       setEditing(false)
-    } catch {
+    } catch (error) {
+      setEditError(errorMessage(error))
       setEditPending(false)
+    }
+  }
+
+  const closeEditor = (): void => {
+    if (editPending || editUploadPending) return
+    controller.releaseAttachmentPreviews(addedEditAttachments.current)
+    addedEditAttachments.current = []
+    setEditing(false)
+    setEditValue(message.content)
+    setEditAttachments(message.attachments ?? [])
+    setEditError(undefined)
+  }
+
+  const addEditFiles = async (files: readonly File[]): Promise<void> => {
+    if (files.length === 0 || editUploadPending || editPending) return
+    setEditUploadPending(true)
+    setEditError(undefined)
+    try {
+      const uploaded = await controller.uploadEditAttachments(files, editAttachments)
+      addedEditAttachments.current.push(...uploaded)
+      setEditAttachments(current => [...current, ...uploaded])
+    } catch (error) {
+      setEditError(errorMessage(error))
+    } finally {
+      setEditUploadPending(false)
+      if (editFileInput.current !== null) editFileInput.current.value = ''
     }
   }
 
   return (
     <article className={css.userRow}>
+      {!editing && message.attachments !== undefined && message.attachments.length > 0 && (
+        <MessageAttachments attachments={message.attachments} />
+      )}
       {editing ? (
         <div className={css.userEditor}>
+          {editAttachments.length > 0 && (
+            <MessageAttachments
+              attachments={editAttachments}
+              placement="editor"
+              onRemove={attachment => {
+                if (addedEditAttachments.current.some(candidate => candidate.id === attachment.id)) {
+                  controller.releaseAttachmentPreviews([attachment])
+                }
+                addedEditAttachments.current = addedEditAttachments.current
+                  .filter(candidate => candidate.id !== attachment.id)
+                setEditAttachments(current => current.filter(candidate => candidate.id !== attachment.id))
+              }}
+            />
+          )}
           <textarea
+            ref={editTextarea}
             autoFocus
+            rows={1}
             value={editValue}
             disabled={editPending}
             aria-label="编辑消息"
@@ -238,29 +556,46 @@ function UserMessageView({
               void submit()
             }}
           />
+          {editError !== undefined && <div className={css.userEditorError} role="alert">{editError}</div>}
           <div className={css.userEditorActions}>
-            <Tooltip label="文件功能即将支持" side="bottom" delayMs={500}>
-              <button
-                type="button"
-                className={css.userEditorAttachment}
-                aria-label="添加文件"
-                disabled
-              >
-                <IconPaperclipOutline16 size={18} />
-              </button>
-            </Tooltip>
+            {conversationMode !== 'expert' && (
+              <>
+                <input
+                  ref={editFileInput}
+                  className={css.fileInput}
+                  type="file"
+                  multiple
+                  tabIndex={-1}
+                  aria-hidden="true"
+                  onChange={event => { void addEditFiles(Array.from(event.target.files ?? [])) }}
+                />
+                <Tooltip label="上传文件" side="bottom" delayMs={500}>
+                  <button
+                    type="button"
+                    className={css.userEditorAttachment}
+                    aria-label="添加文件"
+                    disabled={editPending || editUploadPending}
+                    onClick={() => { editFileInput.current?.click() }}
+                  >
+                    {editUploadPending
+                      ? <IconLoadingOutline16 className={css.attachmentSpinner} size={17} />
+                      : <IconPaperclipOutline16 size={18} />}
+                  </button>
+                </Tooltip>
+              </>
+            )}
             <Button
               variant="outline"
               className={css.userEditorCancel!}
-              disabled={editPending}
-              onClick={() => { setEditing(false); setEditValue(message.content) }}
+              disabled={editPending || editUploadPending}
+              onClick={closeEditor}
             >
               取消
             </Button>
             <Button
               variant="primary"
               className={css.userEditorSend!}
-              disabled={editPending || editValue.trim() === ''}
+              disabled={editPending || editUploadPending || editValue.trim() === ''}
               onClick={() => { void submit() }}
             >
               发送
@@ -269,7 +604,7 @@ function UserMessageView({
         </div>
       ) : (
         <>
-          <div className={css.userBubble}>{message.content}</div>
+          {message.content !== '' && <div className={css.userBubble}>{message.content}</div>}
           <div className={`${css.messageActions} ${css.userMessageActions}`}>
             <ActionButton
               label={copied ? '已复制' : '复制'}
@@ -281,10 +616,18 @@ function UserMessageView({
             <ActionButton
               label="编辑"
               disabled={actionsDisabled}
-              onClick={() => { setEditValue(message.content); setEditing(true) }}
+              onClick={() => {
+                controller.releaseAttachmentPreviews(addedEditAttachments.current)
+                addedEditAttachments.current = []
+                setEditValue(message.content)
+                setEditAttachments(message.attachments ?? [])
+                setEditError(undefined)
+                setEditing(true)
+              }}
             >
               <IconEditOutline16 size={16} />
             </ActionButton>
+            <BranchNavigator message={message} controller={controller} disabled={actionsDisabled} />
           </div>
         </>
       )}
@@ -302,119 +645,44 @@ function AssistantMessageView({
   actionsDisabled: boolean
 }) {
   const { copied, copy } = useCopyAction()
-  const [rating, setRating] = useState<'like' | 'dislike' | undefined>()
-  const [feedbackOpen, setFeedbackOpen] = useState(false)
-  const [feedbackReason, setFeedbackReason] = useState<DislikeReason | undefined>()
-  const [feedbackNote, setFeedbackNote] = useState('')
   const streaming = message.status === 'streaming'
   const content = stripDeepSeekCitationMarkers(message.content)
-  const closeFeedback = (): void => { setFeedbackOpen(false) }
-  const toggleDislike = (): void => {
-    if (rating === 'dislike') {
-      setRating(undefined)
-      return
-    }
-    setFeedbackOpen(true)
-  }
-  const submitFeedback = (): void => {
-    setRating('dislike')
-    setFeedbackOpen(false)
-  }
   return (
-    <>
-      <article className={css.assistantRow}>
-        <Reasoning message={message} />
-        {message.content !== '' && (
-          <MarkdownText
-            text={content}
-            streaming={streaming}
-            codeLabels={{ copyLabel: '复制', copiedLabel: '已复制' }}
-          />
-        )}
-        {streaming && message.content === '' && message.reasoning === undefined && (
-          <div className={css.typing} aria-label="正在生成"><i /><i /><i /></div>
-        )}
-        {message.sources !== undefined && message.sources.length > 0 && <Sources sources={message.sources} />}
-        {message.status === 'stopped' && <div className={css.messageStatus}>已停止生成</div>}
-        {message.status === 'error' && <div className={css.messageError}>{message.error ?? '生成失败'}</div>}
-        {!streaming && content !== '' && (
-          <div className={`${css.messageActions} ${css.assistantMessageActions}`}>
-            <ActionButton
-              label={copied ? '已复制' : '复制'}
-              disabled={actionsDisabled}
-              onClick={() => { void copy(content) }}
-            >
-              {copied ? <IconCheckOutline16 size={16} /> : <IconCopyOutline16 size={16} />}
-            </ActionButton>
-            <ActionButton
-              label="重新生成"
-              disabled={actionsDisabled}
-              onClick={() => { void controller.regenerateMessage(message.id).catch(() => {}) }}
-            >
-              <IconRefreshOutline16 size={16} />
-            </ActionButton>
-            <ActionButton
-              label={rating === 'like' ? '取消喜欢' : '喜欢'}
-              pressed={rating === 'like'}
-              disabled={actionsDisabled}
-              onClick={() => { setRating(current => current === 'like' ? undefined : 'like') }}
-            >
-              {rating === 'like' ? <IconLikeFill16 size={16} /> : <IconLikeOutline16 size={16} />}
-            </ActionButton>
-            <ActionButton
-              label={rating === 'dislike' ? '取消不喜欢' : '不喜欢'}
-              pressed={rating === 'dislike'}
-              disabled={actionsDisabled}
-              onClick={toggleDislike}
-            >
-              {rating === 'dislike'
-                ? <IconDislikeFill16 size={16} />
-                : <IconDislikeOutline16 size={16} />}
-            </ActionButton>
-          </div>
-        )}
-      </article>
-      <Modal
-        open={feedbackOpen}
-        title="反馈"
-        closeLabel="关闭反馈"
-        className={css.feedbackDialog!}
-        headless
-        onClose={closeFeedback}
-      >
-        <div className={css.feedbackContent}>
-          <h2 className={css.feedbackTitle}>反馈</h2>
-          <div className={css.feedbackReasons} role="group" aria-label="不喜欢的原因">
-            {DISLIKE_REASONS.map(reason => (
-              <button
-                key={reason}
-                type="button"
-                className={css.feedbackReason}
-                aria-pressed={feedbackReason === reason}
-                onClick={() => {
-                  setFeedbackReason(current => current === reason ? undefined : reason)
-                }}
-              >
-                {reason}
-              </button>
-            ))}
-          </div>
-          <textarea
-            autoFocus
-            className={css.feedbackTextarea}
-            aria-label="反馈说明"
-            placeholder="我们想知道你对此回答不满意的原因，你认为更好的回答是什么？"
-            value={feedbackNote}
-            maxLength={2000}
-            onChange={event => { setFeedbackNote(event.target.value) }}
-          />
-          <div className={css.feedbackFooter}>
-            <Button variant="outline" onClick={closeFeedback}>取消</Button>
-            <Button variant="primary" onClick={submitFeedback}>提交</Button>
-          </div>
+    <article className={css.assistantRow}>
+      <Reasoning message={message} />
+      {message.content !== '' && (
+        <MarkdownText
+          text={content}
+          streaming={streaming}
+          codeLabels={{ copyLabel: '复制', copiedLabel: '已复制' }}
+        />
+      )}
+      {streaming && message.content === '' && message.reasoning === undefined && (
+        <div className={css.typing} aria-label="正在生成"><i /><i /><i /></div>
+      )}
+      {message.sources !== undefined && message.sources.length > 0 && <Sources sources={message.sources} />}
+      {message.status === 'stopped' && <div className={css.messageStatus}>已停止生成</div>}
+      {message.status === 'error' && <div className={css.messageError}>{message.error ?? '生成失败'}</div>}
+      {!streaming && content !== '' && (
+        <div className={`${css.messageActions} ${css.assistantMessageActions}`}>
+          <BranchNavigator message={message} controller={controller} disabled={actionsDisabled} />
+          <ActionButton
+            label={copied ? '已复制' : '复制'}
+            disabled={actionsDisabled}
+            onClick={() => { void copy(content) }}
+          >
+            {copied ? <IconCheckOutline16 size={16} /> : <IconCopyOutline16 size={16} />}
+          </ActionButton>
+          <ActionButton
+            label="重新生成"
+            disabled={actionsDisabled}
+            onClick={() => { void controller.regenerateMessage(message.id).catch(() => {}) }}
+          >
+            <IconRefreshOutline16 size={16} />
+          </ActionButton>
         </div>
-      </Modal>
-    </>
+      )}
+    </article>
   )
 }
 
@@ -422,13 +690,20 @@ function MessageView({
   message,
   controller,
   actionsDisabled,
+  conversationMode,
 }: {
   message: ChatMessage
   controller: DesktopChatController
   actionsDisabled: boolean
+  conversationMode: ConversationMode
 }) {
   return message.role === 'user'
-    ? <UserMessageView message={message} controller={controller} actionsDisabled={actionsDisabled} />
+    ? <UserMessageView
+        message={message}
+        controller={controller}
+        actionsDisabled={actionsDisabled}
+        conversationMode={conversationMode}
+      />
     : <AssistantMessageView message={message} controller={controller} actionsDisabled={actionsDisabled} />
 }
 
@@ -449,8 +724,87 @@ interface ComposerProps {
 }
 
 function Composer({ controller, snapshot, textarea }: ComposerProps) {
+  const fileInput = useRef<HTMLInputElement>(null)
+  const [previewAttachmentId, setPreviewAttachmentId] = useState<string | undefined>()
+  const previewAttachment = snapshot.attachments.find(attachment => attachment.id === previewAttachmentId)
+  const attachmentUnavailable = snapshot.sendPending
+    || snapshot.activeRequestId !== undefined
+    || snapshot.conversationPhase === 'loading'
+    || snapshot.attachments.some(attachment => attachment.status === 'uploading')
+  const addFiles = (files: FileList | readonly File[]): void => {
+    void controller.addAttachments(Array.from(files))
+  }
   return (
     <div className={css.composer}>
+      {snapshot.attachments.length > 0 && (
+        <div className={css.attachmentList} aria-label="待发送附件">
+          {snapshot.attachments.map(attachment => (
+            <div
+              key={attachment.id}
+              className={css.attachmentCard}
+              data-kind={attachment.kind}
+              data-status={attachment.status}
+              data-previewable={attachment.previewUrl !== undefined}
+              title={attachment.error ?? attachment.name}
+              role={attachment.previewUrl === undefined ? undefined : 'button'}
+              tabIndex={attachment.previewUrl === undefined ? undefined : 0}
+              aria-label={attachment.previewUrl === undefined ? undefined : `预览 ${attachment.name}`}
+              onClick={() => {
+                if (attachment.previewUrl !== undefined) setPreviewAttachmentId(attachment.id)
+              }}
+              onKeyDown={event => {
+                if (event.target !== event.currentTarget || attachment.previewUrl === undefined) return
+                if (event.key !== 'Enter' && event.key !== ' ') return
+                event.preventDefault()
+                setPreviewAttachmentId(attachment.id)
+              }}
+            >
+              {attachment.kind === 'image' && attachment.previewUrl !== undefined ? (
+                <img className={css.attachmentPreview} src={attachment.previewUrl} alt={attachment.name} />
+              ) : (
+                <span className={css.attachmentFileIcon} aria-hidden="true">
+                  <IconPaperclipOutline16 size={18} />
+                </span>
+              )}
+              <span className={css.attachmentInfo}>
+                <span className={css.attachmentName}>{attachment.name}</span>
+                <span className={css.attachmentStatus}>
+                  {attachment.status === 'uploading'
+                    ? '正在解析'
+                    : attachment.status === 'error'
+                      ? '上传失败'
+                      : formatFileSize(attachment.size)}
+                </span>
+              </span>
+              {attachment.status === 'uploading' && (
+                <IconLoadingOutline16 className={css.attachmentSpinner} size={15} />
+              )}
+              {attachment.status === 'error' && (
+                <button
+                  type="button"
+                  className={css.attachmentRetry}
+                  aria-label={`重试上传 ${attachment.name}`}
+                  onClick={event => { event.stopPropagation(); void controller.retryAttachment(attachment.id) }}
+                >
+                  <IconRefreshOutline16 size={15} />
+                </button>
+              )}
+              <button
+                type="button"
+                className={css.attachmentRemove}
+                aria-label={`移除 ${attachment.name}`}
+                onClick={event => {
+                  event.stopPropagation()
+                  setPreviewAttachmentId(current => current === attachment.id ? undefined : current)
+                  controller.removeAttachment(attachment.id)
+                }}
+              >
+                <IconCloseOutline16 size={14} />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
       <textarea
         ref={textarea}
         rows={1}
@@ -459,6 +813,18 @@ function Composer({ controller, snapshot, textarea }: ComposerProps) {
         placeholder="给 DeepSeek 发送消息"
         aria-label="消息"
         onChange={event => { controller.setDraft(event.target.value) }}
+        onPaste={event => {
+          if (snapshot.conversationMode === 'expert') return
+          const files = Array.from(event.clipboardData.items)
+            .filter(item => item.kind === 'file')
+            .flatMap(item => {
+              const file = item.getAsFile()
+              return file === null ? [] : [file]
+            })
+          if (files.length === 0) return
+          event.preventDefault()
+          addFiles(files)
+        }}
         onKeyDown={event => {
           if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return
           event.preventDefault()
@@ -481,31 +847,57 @@ function Composer({ controller, snapshot, textarea }: ComposerProps) {
               深度思考
             </button>
           </Tooltip>
-          <Tooltip label="按需搜索网页" side="top" delayMs={400}>
-            <button
-              type="button"
-              className={css.toggle}
-              aria-pressed={snapshot.options.searchEnabled}
-              onClick={() => { controller.setOptions({
-                ...snapshot.options,
-                searchEnabled: !snapshot.options.searchEnabled,
-              }) }}
-            >
-              <IconGlobeOutline14 size={14} />
-              智能搜索
-            </button>
-          </Tooltip>
+          {snapshot.conversationMode === 'quick' && (
+            <Tooltip label="按需搜索网页" side="top" delayMs={400}>
+              <button
+                type="button"
+                className={css.toggle}
+                aria-pressed={snapshot.options.searchEnabled}
+                onClick={() => { controller.setOptions({
+                  ...snapshot.options,
+                  searchEnabled: !snapshot.options.searchEnabled,
+                }) }}
+              >
+                <IconGlobeOutline14 size={14} />
+                智能搜索
+              </button>
+            </Tooltip>
+          )}
         </div>
         <div className={css.trailingActions}>
-          <button
-            type="button"
-            className={css.attachmentButton}
-            aria-label="附件（暂不可用）"
-            title="暂不支持附件"
-            disabled
-          >
-            <IconPaperclipOutline16 size={17} />
-          </button>
+          {snapshot.conversationMode !== 'expert' && (
+            <>
+              <input
+                ref={fileInput}
+                className={css.fileInput}
+                type="file"
+                multiple
+                tabIndex={-1}
+                onChange={event => {
+                  if (event.target.files !== null) addFiles(event.target.files)
+                  event.target.value = ''
+                }}
+              />
+              <Tooltip
+                label={snapshot.conversationMode === 'quick'
+                  ? '快速模式下，仅识别图片与文件中的文字\n最多 50 个，每个 100 MB，总计 500 MB'
+                  : '识图模式下，可识别图片内容与文件中的文字\n最多 50 个，每个 100 MB，总计 500 MB'}
+                side="top"
+                delayMs={400}
+                maxWidth={280}
+              >
+                <button
+                  type="button"
+                  className={css.attachmentButton}
+                  aria-label="上传文件"
+                  disabled={attachmentUnavailable}
+                  onClick={() => { fileInput.current?.click() }}
+                >
+                  <IconPaperclipOutline16 size={17} />
+                </button>
+              </Tooltip>
+            </>
+          )}
           {snapshot.activeRequestId === undefined ? (
             <Tooltip label="发送" side="top" delayMs={400}>
               <button
@@ -514,6 +906,7 @@ function Composer({ controller, snapshot, textarea }: ComposerProps) {
                 aria-label="发送"
                 disabled={snapshot.sendPending
                   || snapshot.draft.trim() === ''
+                  || snapshot.attachments.some(attachment => attachment.status !== 'ready')
                   || snapshot.conversationPhase === 'loading'}
                 onClick={() => { void controller.send() }}
               >
@@ -534,6 +927,12 @@ function Composer({ controller, snapshot, textarea }: ComposerProps) {
           )}
         </div>
       </div>
+      {previewAttachment !== undefined && previewAttachment.previewUrl !== undefined && (
+        <AttachmentPreview
+          attachment={previewAttachment}
+          onClose={() => { setPreviewAttachmentId(undefined) }}
+        />
+      )}
     </div>
   )
 }
@@ -551,23 +950,25 @@ function NewConversation({
           <FishLogo size={31} />
           <span>使用{currentConversationMode.label}开始对话</span>
         </h1>
-        <div className={css.conversationModes} role="group" aria-label="对话模式">
-          {CONVERSATION_MODES.map(mode => (
-            <button
-              key={mode.id}
-              type="button"
-              className={css.conversationMode}
-              aria-pressed={snapshot.conversationMode === mode.id}
-              aria-label={mode.available ? mode.label : `${mode.label}（暂不可用）`}
-              title={mode.available ? undefined : `暂不支持${mode.label}`}
-              disabled={!mode.available}
-              onClick={() => { controller.setConversationMode(mode.id) }}
-            >
-              <ConversationModeIcon mode={mode.id} />
-              {mode.label}
-            </button>
-          ))}
-        </div>
+        {snapshot.attachments.length === 0 && (
+          <div className={css.conversationModes} role="group" aria-label="对话模式">
+            {CONVERSATION_MODES.map(mode => (
+              <button
+                key={mode.id}
+                type="button"
+                className={css.conversationMode}
+                aria-pressed={snapshot.conversationMode === mode.id}
+                aria-label={mode.available ? mode.label : `${mode.label}（暂不可用）`}
+                title={mode.available ? undefined : `暂不支持${mode.label}`}
+                disabled={!mode.available}
+                onClick={() => { controller.setConversationMode(mode.id) }}
+              >
+                <ConversationModeIcon mode={mode.id} />
+                {mode.label}
+              </button>
+            ))}
+          </div>
+        )}
         {snapshot.conversationError !== undefined && (
           <div className={css.heroError} role="alert">{snapshot.conversationError}</div>
         )}
@@ -748,6 +1149,7 @@ export function DeepSeekChat({ controller }: DeepSeekChatProps) {
                 message={message}
                 controller={controller}
                 actionsDisabled={snapshot.sendPending || snapshot.activeRequestId !== undefined}
+                conversationMode={snapshot.conversationMode}
               />
             ))}
             {snapshot.failedRequestId !== undefined && (

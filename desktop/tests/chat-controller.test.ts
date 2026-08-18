@@ -10,9 +10,13 @@ import type {
   DesktopChatRuntimeState,
   DesktopChatUiState,
   EditMessageRequest,
+  RegenerateMessageRequest,
   SendMessageReceipt,
   SendMessageRequest,
+  UploadAttachmentRequest,
+  UploadedAttachment,
 } from '../src/shared/deepseek-chat'
+import { projectChatMessages } from '../src/shared/deepseek-chat'
 import { DesktopChatController } from '../harness-plugins/recent-menu/src/client/chat-controller'
 
 let animationFrameId = 0
@@ -56,11 +60,14 @@ interface BridgeHarness {
   emit: (event: DesktopChatEvent) => void
   calls: {
     edit: EditMessageRequest[]
+    regenerate: RegenerateMessageRequest[]
     send: SendMessageRequest[]
     retry: string[]
     stop: string[]
     states: DesktopChatUiState[]
     histories: string[]
+    uploads: UploadAttachmentRequest[]
+    cancelledUploads: string[]
   }
   setAuth: (auth: AuthStatus) => void
   setAuthLookup: (handler: () => Promise<AuthStatus>) => void
@@ -72,6 +79,7 @@ interface BridgeHarness {
   setRename: (handler: (conversationId: string, title: string) => Promise<void>) => void
   setRuntime: (runtime: DesktopChatRuntimeState) => void
   setSend: (handler: (request: SendMessageRequest) => Promise<SendMessageReceipt>) => void
+  setUpload: (handler: (request: UploadAttachmentRequest) => Promise<UploadedAttachment>) => void
   setRetry: (handler: (requestId: string) => Promise<SendMessageReceipt>) => void
 }
 
@@ -103,19 +111,35 @@ function createBridgeHarness(): BridgeHarness {
     userMessageId: 'user_edit',
     assistantMessageId: 'assistant_edit',
   })
+  const regenerate = async (): Promise<SendMessageReceipt> => ({
+    requestId: 'request_regenerate',
+    conversationId: 'session_1',
+    userMessageId: 'user_regenerate',
+    assistantMessageId: 'assistant_regenerate',
+  })
   let retry = async (): Promise<SendMessageReceipt> => ({
     requestId: 'request_2',
     conversationId: 'session_1',
     userMessageId: 'user_2',
     assistantMessageId: 'assistant_2',
   })
+  let upload = async (request: UploadAttachmentRequest): Promise<UploadedAttachment> => ({
+    fileId: 'file_fixture',
+    name: request.name,
+    mimeType: request.mimeType,
+    size: request.bytes.byteLength,
+    kind: request.mimeType.startsWith('image/') ? 'image' : 'file',
+  })
   const calls = {
     edit: [] as EditMessageRequest[],
+    regenerate: [] as RegenerateMessageRequest[],
     send: [] as SendMessageRequest[],
     retry: [] as string[],
     stop: [] as string[],
     states: [] as DesktopChatUiState[],
     histories: [] as string[],
+    uploads: [] as UploadAttachmentRequest[],
+    cancelledUploads: [] as string[],
   }
   const bridge: DeepSeekChatBridge = {
     getAuthStatus: async () => await getAuth(),
@@ -127,6 +151,15 @@ function createBridgeHarness(): BridgeHarness {
       return detail
     },
     createConversation: async () => ({ id: 'unused', title: 'unused', updatedAt: 0 }),
+    getAttachmentPreview: async () => ({
+      bytes: new Uint8Array([137, 80, 78, 71]).buffer,
+      mimeType: 'image/png',
+    }),
+    uploadAttachment: async request => {
+      calls.uploads.push(request)
+      return await upload(request)
+    },
+    cancelAttachmentUpload: async uploadId => { calls.cancelledUploads.push(uploadId) },
     sendMessage: async request => {
       calls.send.push(request)
       return await send(request)
@@ -134,6 +167,10 @@ function createBridgeHarness(): BridgeHarness {
     editMessage: async request => {
       calls.edit.push(request)
       return await edit(request)
+    },
+    regenerateMessage: async request => {
+      calls.regenerate.push(request)
+      return await regenerate(request)
     },
     stopGeneration: async requestId => { calls.stop.push(requestId) },
     retryMessage: async requestId => {
@@ -169,6 +206,7 @@ function createBridgeHarness(): BridgeHarness {
     setRename: handler => { rename = handler },
     setRuntime: value => { runtime = value },
     setSend: handler => { send = handler },
+    setUpload: handler => { upload = handler },
     setRetry: handler => { retry = handler },
   }
 }
@@ -208,7 +246,7 @@ test('controller edits a user turn and truncates the following branch', async ()
   controller.dispose()
 })
 
-test('controller regenerates an assistant turn from its preceding user message', async () => {
+test('controller regenerates an assistant turn through the official endpoint and truncates its branch', async () => {
   const harness = createBridgeHarness()
   harness.setDetail({
     id: 'session_1',
@@ -216,6 +254,8 @@ test('controller regenerates an assistant turn from its preceding user message',
     messages: [
       { id: '1', role: 'user', content: 'Question', status: 'complete' },
       { id: '2', role: 'assistant', content: 'Answer', status: 'complete' },
+      { id: '3', role: 'user', content: 'Follow-up', status: 'complete' },
+      { id: '4', role: 'assistant', content: 'Later answer', status: 'complete' },
     ],
   })
   const controller = new DesktopChatController(harness.bridge, () => {})
@@ -224,15 +264,78 @@ test('controller regenerates an assistant turn from its preceding user message',
   controller.activate('session_1')
   await settle()
 
+  harness.setDetail({
+    id: 'session_1',
+    title: 'Fixture branch',
+    messages: [
+      { id: '10', role: 'user', content: 'Question', status: 'complete' },
+      { id: '20', role: 'assistant', content: 'Answer', status: 'complete' },
+      { id: '30', role: 'user', content: 'Follow-up', status: 'complete' },
+      { id: '40', role: 'assistant', content: 'Later answer', status: 'complete' },
+    ],
+  })
+
   await controller.regenerateMessage('2')
 
-  assert.equal(harness.calls.edit.length, 1)
-  assert.equal(harness.calls.edit[0]?.messageId, '1')
-  assert.equal(harness.calls.edit[0]?.prompt, 'Question')
+  assert.deepEqual(harness.calls.regenerate, [{
+    conversationId: 'session_1',
+    messageId: '20',
+    options: { thinkingEnabled: false, searchEnabled: true },
+  }])
+  assert.equal(harness.calls.edit.length, 0)
+  assert.deepEqual(controller.getSnapshot().conversation?.messages, [
+    { id: '1', role: 'user', content: 'Question', status: 'complete' },
+    { id: 'assistant_regenerate', role: 'assistant', content: '', status: 'streaming' },
+  ])
   controller.dispose()
 })
 
-test('controller explains that a stale preload must be restarted before editing', async () => {
+test('controller switches message branches and continues from the selected leaf', async () => {
+  const harness = createBridgeHarness()
+  const messageTree = [
+    { id: '1', parentId: null, role: 'user' as const, content: 'Initial question', status: 'complete' as const },
+    { id: '2', parentId: '1', role: 'assistant' as const, content: 'Initial answer', status: 'complete' as const },
+    { id: '3', parentId: '2', role: 'user' as const, content: 'Old follow-up', status: 'complete' as const },
+    { id: '4', parentId: '3', role: 'assistant' as const, content: 'Old answer', status: 'complete' as const },
+    { id: '5', parentId: '2', role: 'user' as const, content: 'Edited follow-up', status: 'complete' as const },
+    { id: '6', parentId: '5', role: 'assistant' as const, content: 'First answer', status: 'complete' as const },
+    { id: '7', parentId: '5', role: 'assistant' as const, content: 'Regenerated answer', status: 'complete' as const },
+  ]
+  harness.setDetail({
+    id: 'session_1',
+    title: 'Fixture branches',
+    messages: projectChatMessages(messageTree),
+    messageTree,
+  })
+  const controller = new DesktopChatController(harness.bridge, () => {})
+  controller.initialize()
+  await settle()
+  controller.activate('session_1')
+  await settle()
+
+  assert.deepEqual(
+    controller.getSnapshot().conversation?.messages.map(message => message.id),
+    ['1', '2', '5', '7'],
+  )
+  controller.selectMessageBranch('7', -1)
+  assert.deepEqual(
+    controller.getSnapshot().conversation?.messages.map(message => message.id),
+    ['1', '2', '5', '6'],
+  )
+  assert.equal(controller.getSnapshot().conversation?.messages.at(-1)?.branchIndex, 1)
+
+  controller.selectMessageBranch('5', -1)
+  assert.deepEqual(
+    controller.getSnapshot().conversation?.messages.map(message => message.id),
+    ['1', '2', '3', '4'],
+  )
+  controller.setDraft('Continue this branch')
+  await controller.send()
+  assert.equal(harness.calls.send[0]?.parentMessageId, '4')
+  controller.dispose()
+})
+
+test('controller explains that a stale preload must be restarted before regenerating', async () => {
   const harness = createBridgeHarness()
   harness.setDetail({
     id: 'session_1',
@@ -242,7 +345,7 @@ test('controller explains that a stale preload must be restarted before editing'
       { id: '2', role: 'assistant', content: 'Answer', status: 'complete' },
     ],
   })
-  Reflect.deleteProperty(harness.bridge, 'editMessage')
+  Reflect.deleteProperty(harness.bridge, 'regenerateMessage')
   const controller = new DesktopChatController(harness.bridge, () => {})
   controller.initialize()
   await settle()
@@ -292,13 +395,178 @@ test('controller enters a lazy local draft and restores project mode without cre
   assert.equal(controller.getSnapshot().activeConversationId, undefined)
   assert.deepEqual(controller.getSnapshot().conversation?.messages, [])
   assert.equal(controller.getSnapshot().conversationMode, 'quick')
+  assert.equal(controller.getSnapshot().options.searchEnabled, true)
   controller.setConversationMode('expert')
   assert.equal(controller.getSnapshot().conversationMode, 'expert')
+  assert.equal(controller.getSnapshot().options.searchEnabled, false)
+  controller.setConversationMode('vision')
+  assert.equal(controller.getSnapshot().conversationMode, 'vision')
+  assert.equal(controller.getSnapshot().options.searchEnabled, false)
+  controller.setConversationMode('quick')
+  assert.equal(controller.getSnapshot().options.searchEnabled, true)
   assert.equal(harness.calls.send.length, 0)
 
   controller.deactivate()
   assert.equal(controller.getSnapshot().mode, 'project')
   assert.deepEqual(harness.calls.states.at(-1), { mode: 'project' })
+  controller.dispose()
+})
+
+test('controller uploads pasted images in quick mode and sends their file ids', async () => {
+  const harness = createBridgeHarness()
+  const controller = new DesktopChatController(harness.bridge, () => {})
+  controller.initialize()
+  await settle()
+  controller.startDraft()
+
+  controller.setConversationMode('expert')
+  await controller.addAttachments([new File(['blocked'], 'blocked.txt', { type: 'text/plain' })])
+  assert.equal(harness.calls.uploads.length, 0)
+  assert.equal(controller.getSnapshot().conversationError, undefined)
+  assert.deepEqual(controller.getSnapshot().attachments, [])
+
+  controller.setConversationMode('quick')
+  await controller.addAttachments([new File([new Uint8Array([1, 2, 3])], 'fixture.png', {
+    type: 'image/png',
+  })])
+  assert.equal(controller.getSnapshot().conversationMode, 'quick')
+  assert.equal(controller.getSnapshot().attachments[0]?.status, 'ready')
+  assert.equal(harness.calls.uploads[0]?.mode, 'quick')
+
+  controller.setDraft('识别这张图片')
+  await controller.send()
+  assert.equal(harness.calls.send[0]?.mode, 'quick')
+  assert.deepEqual(harness.calls.send[0]?.refFileIds, ['file_fixture'])
+  assert.deepEqual(controller.getSnapshot().attachments, [])
+  const sentAttachment = controller.getSnapshot().conversation?.messages
+    .find(message => message.role === 'user')
+    ?.attachments?.[0]
+  assert.equal(sentAttachment?.fileId, 'file_fixture')
+  assert.equal(sentAttachment?.name, 'fixture.png')
+  assert.match(sentAttachment?.previewUrl ?? '', /^blob:/)
+  controller.dispose()
+})
+
+test('controller creates local previews for uploaded documents', async () => {
+  const harness = createBridgeHarness()
+  const controller = new DesktopChatController(harness.bridge, () => {})
+  controller.initialize()
+  await settle()
+  controller.startDraft()
+
+  await controller.addAttachments([new File(['preview content'], 'notes.md', { type: 'text/markdown' })])
+
+  assert.equal(controller.getSnapshot().attachments[0]?.status, 'ready')
+  assert.match(controller.getSnapshot().attachments[0]?.previewUrl ?? '', /^blob:/)
+  controller.setConversationMode('vision')
+  assert.equal(controller.getSnapshot().conversationMode, 'quick')
+  const attachmentId = controller.getSnapshot().attachments[0]?.id
+  assert.ok(attachmentId)
+  controller.removeAttachment(attachmentId)
+  controller.setConversationMode('vision')
+  assert.equal(controller.getSnapshot().conversationMode, 'vision')
+  controller.dispose()
+})
+
+test('controller cancels an in-flight attachment when it is removed', async () => {
+  const harness = createBridgeHarness()
+  const upload = deferred<UploadedAttachment>()
+  harness.setUpload(async () => await upload.promise)
+  const controller = new DesktopChatController(harness.bridge, () => {})
+  controller.initialize()
+  await settle()
+  controller.startDraft()
+
+  const adding = controller.addAttachments([new File(['fixture'], 'fixture.txt', { type: 'text/plain' })])
+  await settle()
+  const uploadId = harness.calls.uploads[0]?.uploadId
+  assert.ok(uploadId)
+
+  controller.removeAttachment(uploadId)
+  assert.deepEqual(harness.calls.cancelledUploads, [uploadId])
+  assert.deepEqual(controller.getSnapshot().attachments, [])
+
+  upload.resolve({
+    fileId: 'file_removed',
+    name: 'fixture.txt',
+    mimeType: 'text/plain',
+    size: 7,
+    kind: 'file',
+  })
+  await adding
+  assert.deepEqual(controller.getSnapshot().attachments, [])
+  controller.dispose()
+})
+
+test('controller serializes attachment uploads across picker batches', async () => {
+  const harness = createBridgeHarness()
+  const gates: Array<Deferred<void>> = []
+  let activeUploads = 0
+  let maximumActiveUploads = 0
+  harness.setUpload(async request => {
+    const gate = deferred<void>()
+    gates.push(gate)
+    activeUploads += 1
+    maximumActiveUploads = Math.max(maximumActiveUploads, activeUploads)
+    await gate.promise
+    activeUploads -= 1
+    return {
+      fileId: `file_${request.name}`,
+      name: request.name,
+      mimeType: request.mimeType,
+      size: request.bytes.byteLength,
+      kind: 'file',
+    }
+  })
+  const controller = new DesktopChatController(harness.bridge, () => {})
+  controller.initialize()
+  await settle()
+  controller.startDraft()
+
+  const firstBatch = controller.addAttachments([
+    new File(['a'], 'a.txt', { type: 'text/plain' }),
+    new File(['b'], 'b.txt', { type: 'text/plain' }),
+  ])
+  const secondBatch = controller.addAttachments([
+    new File(['c'], 'c.txt', { type: 'text/plain' }),
+  ])
+  await settle()
+  assert.equal(harness.calls.uploads.length, 1)
+
+  gates[0]?.resolve(undefined)
+  await settle()
+  assert.equal(harness.calls.uploads.length, 2)
+  gates[1]?.resolve(undefined)
+  await settle()
+  assert.equal(harness.calls.uploads.length, 3)
+  gates[2]?.resolve(undefined)
+  await Promise.all([firstBatch, secondBatch])
+
+  assert.equal(maximumActiveUploads, 1)
+  assert.deepEqual(controller.getSnapshot().attachments.map(attachment => attachment.status), [
+    'ready',
+    'ready',
+    'ready',
+  ])
+  controller.dispose()
+})
+
+test('controller rejects drafts whose attachments exceed 500 MB in aggregate', async () => {
+  const harness = createBridgeHarness()
+  const controller = new DesktopChatController(harness.bridge, () => {})
+  controller.initialize()
+  await settle()
+  controller.startDraft()
+  const files = Array.from({ length: 6 }, (_, index) => ({
+    name: `fixture-${index}.bin`,
+    type: 'application/octet-stream',
+    size: 90 * 1024 * 1024,
+  }) as File)
+
+  await controller.addAttachments(files)
+
+  assert.deepEqual(harness.calls.uploads, [])
+  assert.match(controller.getSnapshot().conversationError ?? '', /500 MB/)
   controller.dispose()
 })
 

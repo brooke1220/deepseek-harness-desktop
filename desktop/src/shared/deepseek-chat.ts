@@ -5,8 +5,12 @@ export const DEEPSEEK_CHAT_IPC = {
   listConversations: 'deepseek-chat:list-conversations',
   getConversation: 'deepseek-chat:get-conversation',
   createConversation: 'deepseek-chat:create-conversation',
+  getAttachmentPreview: 'deepseek-chat:get-attachment-preview',
+  uploadAttachment: 'deepseek-chat:upload-attachment',
+  cancelAttachmentUpload: 'deepseek-chat:cancel-attachment-upload',
   sendMessage: 'deepseek-chat:send-message',
   editMessage: 'deepseek-chat:edit-message',
+  regenerateMessage: 'deepseek-chat:regenerate-message',
   stopGeneration: 'deepseek-chat:stop-generation',
   retryMessage: 'deepseek-chat:retry-message',
   renameConversation: 'deepseek-chat:rename-conversation',
@@ -35,21 +39,37 @@ export interface ChatSource {
   snippet?: string | undefined
 }
 
+export interface ChatAttachment {
+  id: string
+  fileId?: string | undefined
+  name: string
+  mimeType: string
+  size: number
+  kind: 'file' | 'image'
+  previewUrl?: string | undefined
+}
+
 export interface ChatMessage {
   id: string
   role: 'user' | 'assistant'
+  parentId?: string | null | undefined
   content: string
   reasoning?: string | undefined
   reasoningDurationSeconds?: number | undefined
   sources?: ChatSource[] | undefined
+  attachments?: ChatAttachment[] | undefined
   status?: 'complete' | 'streaming' | 'stopped' | 'error' | undefined
   error?: string | undefined
+  branchIndex?: number | undefined
+  branchCount?: number | undefined
 }
 
 export interface ConversationDetail {
   id: string
   title: string
+  mode?: ConversationMode | undefined
   messages: ChatMessage[]
+  messageTree?: ChatMessage[] | undefined
 }
 
 export interface ChatOptions {
@@ -59,6 +79,27 @@ export interface ChatOptions {
 
 export type ConversationMode = 'quick' | 'expert' | 'vision'
 
+export interface UploadAttachmentRequest {
+  uploadId: string
+  name: string
+  mimeType: string
+  bytes: ArrayBuffer
+  mode: ConversationMode
+}
+
+export interface UploadedAttachment {
+  fileId: string
+  name: string
+  mimeType: string
+  size: number
+  kind: 'file' | 'image'
+}
+
+export interface AttachmentPreviewData {
+  bytes: ArrayBuffer
+  mimeType: string
+}
+
 export interface ConversationPage {
   items: ConversationSummary[]
   nextCursor?: string | undefined
@@ -66,14 +107,55 @@ export interface ConversationPage {
 
 export interface SendMessageRequest {
   conversationId?: string | undefined
+  parentMessageId?: string | undefined
   prompt: string
   options: ChatOptions
+  mode: ConversationMode
+  refFileIds: string[]
+}
+
+export function projectChatMessages(
+  messageTree: readonly ChatMessage[],
+  selectedMessageIds: ReadonlySet<string> = new Set(),
+): ChatMessage[] {
+  const children = new Map<string | null, ChatMessage[]>()
+  for (const message of messageTree) {
+    if (message.parentId === undefined) return [...messageTree]
+    const siblings = children.get(message.parentId) ?? []
+    siblings.push(message)
+    children.set(message.parentId, siblings)
+  }
+
+  const projected: ChatMessage[] = []
+  const visited = new Set<string>()
+  let parentId: string | null = null
+  while (projected.length < messageTree.length) {
+    const siblings = children.get(parentId)
+    if (siblings === undefined || siblings.length === 0) break
+    const selected = siblings.find(message => selectedMessageIds.has(message.id)) ?? siblings.at(-1)
+    if (selected === undefined || visited.has(selected.id)) break
+    visited.add(selected.id)
+    projected.push({
+      ...selected,
+      branchIndex: siblings.indexOf(selected) + 1,
+      branchCount: siblings.length,
+    })
+    parentId = selected.id
+  }
+  return projected
 }
 
 export interface EditMessageRequest {
   conversationId: string
   messageId: string
   prompt: string
+  options: ChatOptions
+  refFileIds?: string[] | undefined
+}
+
+export interface RegenerateMessageRequest {
+  conversationId: string
+  messageId: string
   options: ChatOptions
 }
 
@@ -157,8 +239,12 @@ export interface DeepSeekChatBridge {
   listConversations: (cursor?: string) => Promise<ConversationPage>
   getConversation: (conversationId: string) => Promise<ConversationDetail>
   createConversation: () => Promise<ConversationSummary>
+  getAttachmentPreview: (fileId: string) => Promise<AttachmentPreviewData>
+  uploadAttachment: (request: UploadAttachmentRequest) => Promise<UploadedAttachment>
+  cancelAttachmentUpload: (uploadId: string) => Promise<void>
   sendMessage: (request: SendMessageRequest) => Promise<SendMessageReceipt>
   editMessage: (request: EditMessageRequest) => Promise<SendMessageReceipt>
+  regenerateMessage: (request: RegenerateMessageRequest) => Promise<SendMessageReceipt>
   stopGeneration: (requestId: string) => Promise<void>
   retryMessage: (requestId: string) => Promise<SendMessageReceipt>
   renameConversation: (conversationId: string, title: string) => Promise<number>

@@ -7,9 +7,11 @@ import {
   validateEditMessageRequest,
   validateId,
   validateOptions,
+  validateRegenerateMessageRequest,
   validateSendRequest,
   validateTitle,
   validateUiState,
+  validateUploadAttachmentRequest,
 } from '../src/main/deepseek-chat/ipc-validation'
 
 test('IPC origin validation accepts only the active Harness origin', () => {
@@ -37,12 +39,18 @@ test('IPC validates identifiers and opaque pagination cursors independently', ()
 test('IPC validates text length, options, and UI mode', () => {
   assert.deepEqual(validateSendRequest({
     conversationId: 'session_1',
+    parentMessageId: '1002',
     prompt: '  fixture prompt  ',
     options: { thinkingEnabled: true, searchEnabled: false },
+    mode: 'vision',
+    refFileIds: ['file_1'],
   }), {
     conversationId: 'session_1',
+    parentMessageId: '1002',
     prompt: 'fixture prompt',
     options: { thinkingEnabled: true, searchEnabled: false },
+    mode: 'vision',
+    refFileIds: ['file_1'],
   })
   assert.throws(() => validateSendRequest({ prompt: ' ', options: {} }), /消息长度/)
   assert.throws(() => validateSendRequest({
@@ -64,7 +72,33 @@ test('IPC validates text length, options, and UI mode', () => {
     prompt: 'edited prompt',
     options: { thinkingEnabled: true, searchEnabled: true },
   })
+  assert.deepEqual(validateRegenerateMessageRequest({
+    conversationId: 'session_1',
+    messageId: '1002',
+    options: { thinkingEnabled: false, searchEnabled: true },
+  }), {
+    conversationId: 'session_1',
+    messageId: '1002',
+    options: { thinkingEnabled: false, searchEnabled: true },
+  })
+  assert.throws(() => validateRegenerateMessageRequest({
+    conversationId: 'session_1',
+    messageId: '../1002',
+    options: { thinkingEnabled: false, searchEnabled: true },
+  }), /消息 ID/)
   assert.throws(() => validateOptions({ thinkingEnabled: 'yes', searchEnabled: false }), /选项/)
+  const bytes = new Uint8Array([1, 2, 3]).buffer
+  assert.deepEqual(validateUploadAttachmentRequest({
+    uploadId: 'upload_1', name: ' fixture.txt ', mimeType: 'text/plain', bytes, mode: 'quick',
+  }), {
+    uploadId: 'upload_1', name: 'fixture.txt', mimeType: 'text/plain', bytes, mode: 'quick',
+  })
+  assert.throws(() => validateUploadAttachmentRequest({
+    uploadId: 'upload_1', name: '../secret.txt', mimeType: 'text/plain', bytes, mode: 'quick',
+  }), /文件名/)
+  assert.throws(() => validateUploadAttachmentRequest({
+    uploadId: 'upload_1', name: 'fixture.txt', mimeType: 'text/plain', bytes: new ArrayBuffer(0), mode: 'quick',
+  }), /100 MB/)
   assert.equal(validateTitle('  Fixture title  '), 'Fixture title')
   assert.throws(() => validateTitle('x'.repeat(201)), /标题长度/)
   assert.deepEqual(validateUiState({ mode: 'chat', conversationId: 'session_1' }), {
