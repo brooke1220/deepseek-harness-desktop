@@ -510,15 +510,16 @@ test('adapter uploads documents and forks images for vision before polling', asy
       data: { biz_data: { files: [{ id: 'file_quick_image', status: 'CONTENT_EMPTY' }] } },
     }),
   )
-  const quickImage = await adapter(quickImageSession, UPLOAD_POW_CHALLENGE).uploadAttachment({
-    uploadId: 'upload_quick_image',
-    name: 'quick-image.png',
-    mimeType: 'image/png',
-    bytes: new Uint8Array([1, 2, 3]).buffer,
-    mode: 'quick',
-  }, new AbortController().signal)
-  assert.equal(quickImage.fileId, 'file_quick_image')
-  assert.equal(quickImage.kind, 'image')
+  await assert.rejects(
+    adapter(quickImageSession, UPLOAD_POW_CHALLENGE).uploadAttachment({
+      uploadId: 'upload_quick_image',
+      name: 'quick-image.png',
+      mimeType: 'image/png',
+      bytes: new Uint8Array([1, 2, 3]).buffer,
+      mode: 'quick',
+    }, new AbortController().signal),
+    /\u672a\u63d0\u53d6\u5230\u6587\u5b57/,
+  )
   assert.equal(quickImageSession.calls.length, 3)
   assert.match(quickImageSession.calls[2]?.url ?? '', /\/file\/fetch_files\?file_ids=file_quick_image$/)
 
@@ -641,11 +642,11 @@ test('adapter recognizes historical images and loads the official signed preview
           fragments: [
             {
               type: 'FILE',
+              state: 'signed preview state',
               content: {
                 id: 'file_image',
                 file_name: 'image.png',
                 file_size: 38_000,
-                state: 'signed preview state',
               },
             },
             { type: 'REQUEST', content: 'Describe this image' },
@@ -672,6 +673,36 @@ test('adapter recognizes historical images and loads the official signed preview
   assert.equal(preview.mimeType, 'image/png')
   assert.equal(preview.bytes.byteLength, 4)
   assert.equal(session.calls[1]?.url, previewUrl.toString())
+})
+
+test('adapter builds a signed preview URL from fetch_files metadata', async () => {
+  const session = new FakeSession()
+  session.responses.push(
+    jsonResponse({
+      code: 0,
+      data: {
+        biz_data: {
+          files: [{
+            id: 'file_fetched_image',
+            file_name: 'fetched.png',
+            file_size: 4,
+            signed_path: '/file?file_id=file_fetched_image&state=fetched%20signed%20state',
+          }],
+        },
+      },
+    }),
+    new Response(new Uint8Array([137, 80, 78, 71]), {
+      headers: { 'content-type': 'image/png', 'content-length': '4' },
+    }),
+  )
+  const preview = await adapter(session).getAttachmentPreview('file_fetched_image')
+
+  assert.equal(preview.mimeType, 'image/png')
+  const sourceUrl = new URL(session.calls[1]?.url ?? '')
+  assert.equal(sourceUrl.origin, 'https://files.deepseeksvc.com')
+  assert.equal(sourceUrl.searchParams.get('file_id'), 'file_fetched_image')
+  assert.equal(sourceUrl.searchParams.get('state'), 'fetched signed state')
+  assert.equal(sourceUrl.searchParams.get('ty'), 'p')
 })
 
 test('adapter regenerates an assistant message with the official payload and completion PoW target', async () => {

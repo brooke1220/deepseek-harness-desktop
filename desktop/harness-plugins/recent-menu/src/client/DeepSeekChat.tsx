@@ -23,9 +23,13 @@ import {
   IconChevronRightOutline14,
   IconCloseOutline16,
   IconCopyOutline16,
+  IconDislikeFill16,
+  IconDislikeOutline16,
   IconEditOutline16,
   IconEllipsisOutline16,
   IconGlobeOutline14,
+  IconLikeFill16,
+  IconLikeOutline16,
   IconLoadingOutline16,
   IconPaperclipOutline16,
   IconRefreshOutline16,
@@ -45,6 +49,7 @@ import {
   errorMessage,
   type ChatControllerSnapshot,
   type DesktopChatController,
+  type DraftAttachment,
 } from './chat-controller'
 import { stripDeepSeekCitationMarkers } from './citation-markers'
 import css from './DeepSeekChat.module.css'
@@ -190,13 +195,38 @@ function attachmentTypeLabel(attachment: ChatAttachment): string {
   return attachment.size > 0 ? `${type} ${formatFileSize(attachment.size)}` : type
 }
 
+function editableAttachments(attachments: readonly ChatAttachment[]): DraftAttachment[] {
+  return attachments.map(attachment => ({ ...attachment, status: 'ready' }))
+}
+
+function attachmentDraftStatus(attachment: ChatAttachment): DraftAttachment['status'] | undefined {
+  const status = (attachment as Partial<DraftAttachment>).status
+  return status === 'uploading' || status === 'ready' || status === 'error' ? status : undefined
+}
+
+function attachmentDraftError(attachment: ChatAttachment): string | undefined {
+  return (attachment as Partial<DraftAttachment>).error
+}
+
+function clipboardFiles(data: DataTransfer): File[] {
+  const itemFiles = Array.from(data.items)
+    .filter(item => item.kind === 'file')
+    .flatMap(item => {
+      const file = item.getAsFile()
+      return file === null ? [] : [file]
+    })
+  return itemFiles.length > 0 ? itemFiles : Array.from(data.files)
+}
+
 function MessageAttachments({
   attachments,
   placement = 'message',
+  processingLabel = '正在处理',
   onRemove,
 }: {
-  attachments: ChatAttachment[]
+  attachments: readonly ChatAttachment[]
   placement?: 'message' | 'editor' | undefined
+  processingLabel?: string | undefined
   onRemove?: ((attachment: ChatAttachment) => void) | undefined
 }) {
   const [previewAttachmentId, setPreviewAttachmentId] = useState<string | undefined>()
@@ -208,51 +238,68 @@ function MessageAttachments({
         data-placement={placement}
         aria-label="消息附件"
       >
-        {attachments.map(attachment => (
-          <div
-            key={attachment.id}
-            className={css.messageAttachmentCard}
-            data-kind={attachment.kind}
-            data-previewable={attachment.previewUrl !== undefined}
-            role={attachment.previewUrl === undefined ? undefined : 'button'}
-            tabIndex={attachment.previewUrl === undefined ? undefined : 0}
-            aria-label={attachment.previewUrl === undefined ? attachment.name : `预览 ${attachment.name}`}
-            onClick={() => {
-              if (attachment.previewUrl !== undefined) setPreviewAttachmentId(attachment.id)
-            }}
-            onKeyDown={event => {
-              if (attachment.previewUrl === undefined) return
-              if (event.key !== 'Enter' && event.key !== ' ') return
-              event.preventDefault()
-              setPreviewAttachmentId(attachment.id)
-            }}
-          >
-            {attachment.kind === 'image' && attachment.previewUrl !== undefined ? (
-              <img src={attachment.previewUrl} alt="" />
-            ) : (
-              <>
-                <span className={css.messageFileIcon} aria-hidden="true"><i /><i /><i /></span>
-                <span className={css.messageAttachmentInfo}>
-                  <strong>{attachment.name}</strong>
-                  <small>{attachmentTypeLabel(attachment)}</small>
+        {attachments.map(attachment => {
+          const status = attachmentDraftStatus(attachment)
+          const error = attachmentDraftError(attachment)
+          return (
+            <div
+              key={attachment.id}
+              className={css.messageAttachmentCard}
+              data-kind={attachment.kind}
+              data-status={status}
+              data-previewable={attachment.previewUrl !== undefined}
+              role={attachment.previewUrl === undefined ? undefined : 'button'}
+              tabIndex={attachment.previewUrl === undefined ? undefined : 0}
+              aria-label={attachment.previewUrl === undefined ? attachment.name : `预览 ${attachment.name}`}
+              onClick={() => {
+                if (attachment.previewUrl !== undefined) setPreviewAttachmentId(attachment.id)
+              }}
+              onKeyDown={event => {
+                if (attachment.previewUrl === undefined) return
+                if (event.key !== 'Enter' && event.key !== ' ') return
+                event.preventDefault()
+                setPreviewAttachmentId(attachment.id)
+              }}
+            >
+              {attachment.kind === 'image' && attachment.previewUrl !== undefined ? (
+                <img src={attachment.previewUrl} alt="" />
+              ) : (
+                <>
+                  <span className={css.messageFileIcon} aria-hidden="true"><i /><i /><i /></span>
+                  <span className={css.messageAttachmentInfo}>
+                    <strong>{attachment.name}</strong>
+                    <small>{status === 'uploading'
+                      ? processingLabel
+                      : status === 'error'
+                        ? error ?? '上传失败'
+                        : attachmentTypeLabel(attachment)}</small>
+                  </span>
+                </>
+              )}
+              {placement === 'editor' && attachment.kind === 'image' && status === 'uploading' && (
+                <span className={css.messageAttachmentProgress} aria-label={processingLabel}>
+                  <IconLoadingOutline16 size={15} />
                 </span>
-              </>
-            )}
-            {onRemove !== undefined && (
-              <button
-                type="button"
-                className={css.messageAttachmentRemove}
-                aria-label={`移除 ${attachment.name}`}
-                onClick={event => {
-                  event.stopPropagation()
-                  onRemove(attachment)
-                }}
-              >
-                <IconCloseOutline16 size={13} />
-              </button>
-            )}
-          </div>
-        ))}
+              )}
+              {placement === 'editor' && attachment.kind === 'image' && status === 'error' && (
+                <span className={css.messageAttachmentImageError}>{error ?? '上传失败'}</span>
+              )}
+              {onRemove !== undefined && (
+                <button
+                  type="button"
+                  className={css.messageAttachmentRemove}
+                  aria-label={`移除 ${attachment.name}`}
+                  onClick={event => {
+                    event.stopPropagation()
+                    onRemove(attachment)
+                  }}
+                >
+                  <IconCloseOutline16 size={13} />
+                </button>
+              )}
+            </div>
+          )
+        })}
       </div>
       {previewAttachment !== undefined && previewAttachment.previewUrl !== undefined && (
         <AttachmentPreview
@@ -450,15 +497,22 @@ function UserMessageView({
   const [editing, setEditing] = useState(false)
   const [editValue, setEditValue] = useState(message.content)
   const [editPending, setEditPending] = useState(false)
-  const [editUploadPending, setEditUploadPending] = useState(false)
+  const [editUploadCount, setEditUploadCount] = useState(0)
   const [editError, setEditError] = useState<string | undefined>()
-  const [editAttachments, setEditAttachments] = useState<ChatAttachment[]>(message.attachments ?? [])
+  const [editAttachments, setEditAttachments] = useState<DraftAttachment[]>(
+    editableAttachments(message.attachments ?? []),
+  )
   const editTextarea = useRef<HTMLTextAreaElement>(null)
   const editFileInput = useRef<HTMLInputElement>(null)
-  const addedEditAttachments = useRef<ChatAttachment[]>([])
+  const addedEditAttachments = useRef(new Map<string, DraftAttachment>())
+  const removedEditAttachmentIds = useRef(new Set<string>())
+  const editAttachmentsBlocked = editAttachments.some(attachment => attachment.status !== 'ready')
 
   useEffect(() => () => {
-    controller.releaseAttachmentPreviews(addedEditAttachments.current)
+    for (const attachment of addedEditAttachments.current.values()) {
+      if (attachment.status === 'uploading') controller.cancelEditAttachmentUpload(attachment.id)
+    }
+    controller.releaseAttachmentPreviews([...addedEditAttachments.current.values()])
   }, [controller])
 
   useLayoutEffect(() => {
@@ -481,13 +535,14 @@ function UserMessageView({
 
   const submit = async (): Promise<void> => {
     const normalized = editValue.trim()
-    if (normalized === '' || editPending || editUploadPending) return
+    if (normalized === '' || editPending || editUploadCount > 0 || editAttachmentsBlocked) return
     setEditPending(true)
     setEditError(undefined)
     try {
       await controller.editMessage(message.id, normalized, editAttachments)
-      controller.retainAttachmentPreviews(addedEditAttachments.current)
-      addedEditAttachments.current = []
+      controller.retainAttachmentPreviews([...addedEditAttachments.current.values()])
+      addedEditAttachments.current.clear()
+      removedEditAttachmentIds.current.clear()
       setEditing(false)
     } catch (error) {
       setEditError(errorMessage(error))
@@ -496,27 +551,34 @@ function UserMessageView({
   }
 
   const closeEditor = (): void => {
-    if (editPending || editUploadPending) return
-    controller.releaseAttachmentPreviews(addedEditAttachments.current)
-    addedEditAttachments.current = []
+    if (editPending || editUploadCount > 0) return
+    controller.releaseAttachmentPreviews([...addedEditAttachments.current.values()])
+    addedEditAttachments.current.clear()
+    removedEditAttachmentIds.current.clear()
     setEditing(false)
     setEditValue(message.content)
-    setEditAttachments(message.attachments ?? [])
+    setEditAttachments(editableAttachments(message.attachments ?? []))
     setEditError(undefined)
   }
 
   const addEditFiles = async (files: readonly File[]): Promise<void> => {
-    if (files.length === 0 || editUploadPending || editPending) return
-    setEditUploadPending(true)
+    if (files.length === 0 || editPending) return
+    setEditUploadCount(count => count + 1)
     setEditError(undefined)
     try {
-      const uploaded = await controller.uploadEditAttachments(files, editAttachments)
-      addedEditAttachments.current.push(...uploaded)
-      setEditAttachments(current => [...current, ...uploaded])
+      await controller.uploadEditAttachments(files, editAttachments, batch => {
+        const batchIds = new Set(batch.map(attachment => attachment.id))
+        const visible = batch.filter(attachment => !removedEditAttachmentIds.current.has(attachment.id))
+        for (const attachment of visible) addedEditAttachments.current.set(attachment.id, attachment)
+        setEditAttachments(current => [
+          ...current.filter(attachment => !batchIds.has(attachment.id)),
+          ...visible,
+        ])
+      })
     } catch (error) {
       setEditError(errorMessage(error))
     } finally {
-      setEditUploadPending(false)
+      setEditUploadCount(count => Math.max(0, count - 1))
       if (editFileInput.current !== null) editFileInput.current.value = ''
     }
   }
@@ -532,12 +594,15 @@ function UserMessageView({
             <MessageAttachments
               attachments={editAttachments}
               placement="editor"
+              processingLabel={conversationMode === 'quick' ? '正在提取文字' : '正在解析'}
               onRemove={attachment => {
-                if (addedEditAttachments.current.some(candidate => candidate.id === attachment.id)) {
+                const added = addedEditAttachments.current.get(attachment.id)
+                if (added !== undefined) {
+                  if (added.status === 'uploading') controller.cancelEditAttachmentUpload(attachment.id)
                   controller.releaseAttachmentPreviews([attachment])
+                  addedEditAttachments.current.delete(attachment.id)
+                  removedEditAttachmentIds.current.add(attachment.id)
                 }
-                addedEditAttachments.current = addedEditAttachments.current
-                  .filter(candidate => candidate.id !== attachment.id)
                 setEditAttachments(current => current.filter(candidate => candidate.id !== attachment.id))
               }}
             />
@@ -550,6 +615,13 @@ function UserMessageView({
             disabled={editPending}
             aria-label="编辑消息"
             onChange={event => { setEditValue(event.target.value) }}
+            onPaste={event => {
+              if (conversationMode === 'expert') return
+              const files = clipboardFiles(event.clipboardData)
+              if (files.length === 0) return
+              event.preventDefault()
+              void addEditFiles(files)
+            }}
             onKeyDown={event => {
               if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return
               event.preventDefault()
@@ -574,12 +646,10 @@ function UserMessageView({
                     type="button"
                     className={css.userEditorAttachment}
                     aria-label="添加文件"
-                    disabled={editPending || editUploadPending}
+                    disabled={editPending}
                     onClick={() => { editFileInput.current?.click() }}
                   >
-                    {editUploadPending
-                      ? <IconLoadingOutline16 className={css.attachmentSpinner} size={17} />
-                      : <IconPaperclipOutline16 size={18} />}
+                    <IconPaperclipOutline16 size={18} />
                   </button>
                 </Tooltip>
               </>
@@ -587,7 +657,7 @@ function UserMessageView({
             <Button
               variant="outline"
               className={css.userEditorCancel!}
-              disabled={editPending || editUploadPending}
+              disabled={editPending || editUploadCount > 0}
               onClick={closeEditor}
             >
               取消
@@ -595,7 +665,10 @@ function UserMessageView({
             <Button
               variant="primary"
               className={css.userEditorSend!}
-              disabled={editPending || editUploadPending || editValue.trim() === ''}
+              disabled={editPending
+                || editUploadCount > 0
+                || editAttachmentsBlocked
+                || editValue.trim() === ''}
               onClick={() => { void submit() }}
             >
               发送
@@ -617,10 +690,11 @@ function UserMessageView({
               label="编辑"
               disabled={actionsDisabled}
               onClick={() => {
-                controller.releaseAttachmentPreviews(addedEditAttachments.current)
-                addedEditAttachments.current = []
+                controller.releaseAttachmentPreviews([...addedEditAttachments.current.values()])
+                addedEditAttachments.current.clear()
+                removedEditAttachmentIds.current.clear()
                 setEditValue(message.content)
-                setEditAttachments(message.attachments ?? [])
+                setEditAttachments(editableAttachments(message.attachments ?? []))
                 setEditError(undefined)
                 setEditing(true)
               }}
@@ -645,6 +719,7 @@ function AssistantMessageView({
   actionsDisabled: boolean
 }) {
   const { copied, copy } = useCopyAction()
+  const [rating, setRating] = useState<'like' | 'dislike' | undefined>()
   const streaming = message.status === 'streaming'
   const content = stripDeepSeekCitationMarkers(message.content)
   return (
@@ -679,6 +754,24 @@ function AssistantMessageView({
             onClick={() => { void controller.regenerateMessage(message.id).catch(() => {}) }}
           >
             <IconRefreshOutline16 size={16} />
+          </ActionButton>
+          <ActionButton
+            label={rating === 'like' ? '取消喜欢' : '喜欢'}
+            pressed={rating === 'like'}
+            disabled={actionsDisabled}
+            onClick={() => { setRating(current => current === 'like' ? undefined : 'like') }}
+          >
+            {rating === 'like' ? <IconLikeFill16 size={16} /> : <IconLikeOutline16 size={16} />}
+          </ActionButton>
+          <ActionButton
+            label={rating === 'dislike' ? '取消不喜欢' : '不喜欢'}
+            pressed={rating === 'dislike'}
+            disabled={actionsDisabled}
+            onClick={() => { setRating(current => current === 'dislike' ? undefined : 'dislike') }}
+          >
+            {rating === 'dislike'
+              ? <IconDislikeFill16 size={16} />
+              : <IconDislikeOutline16 size={16} />}
           </ActionButton>
         </div>
       )}
@@ -770,16 +863,19 @@ function Composer({ controller, snapshot, textarea }: ComposerProps) {
                 <span className={css.attachmentName}>{attachment.name}</span>
                 <span className={css.attachmentStatus}>
                   {attachment.status === 'uploading'
-                    ? '正在解析'
+                    ? snapshot.conversationMode === 'quick' ? '正在提取文字' : '正在解析'
                     : attachment.status === 'error'
-                      ? '上传失败'
+                      ? attachment.error ?? '上传失败'
                       : formatFileSize(attachment.size)}
                 </span>
               </span>
+              {attachment.kind === 'image' && attachment.status === 'error' && (
+                <span className={css.attachmentImageError}>{attachment.error ?? '上传失败'}</span>
+              )}
               {attachment.status === 'uploading' && (
                 <IconLoadingOutline16 className={css.attachmentSpinner} size={15} />
               )}
-              {attachment.status === 'error' && (
+              {attachment.status === 'error' && attachment.error !== '未提取到文字' && (
                 <button
                   type="button"
                   className={css.attachmentRetry}
@@ -815,12 +911,7 @@ function Composer({ controller, snapshot, textarea }: ComposerProps) {
         onChange={event => { controller.setDraft(event.target.value) }}
         onPaste={event => {
           if (snapshot.conversationMode === 'expert') return
-          const files = Array.from(event.clipboardData.items)
-            .filter(item => item.kind === 'file')
-            .flatMap(item => {
-              const file = item.getAsFile()
-              return file === null ? [] : [file]
-            })
+          const files = clipboardFiles(event.clipboardData)
           if (files.length === 0) return
           event.preventDefault()
           addFiles(files)

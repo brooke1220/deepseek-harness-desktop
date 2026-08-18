@@ -17,7 +17,8 @@ import {
 export const DEEPSEEK_CHAT_ORIGIN = 'https://chat.deepseek.com'
 export const DEEPSEEK_SIGN_IN_URL = `${DEEPSEEK_CHAT_ORIGIN}/sign_in`
 export const DEEPSEEK_API_BASE = `${DEEPSEEK_CHAT_ORIGIN}/api/v0`
-export const DEEPSEEK_PROTOCOL_REVISION = 'web-v0-2026-08-18.21'
+const DEEPSEEK_FILE_ORIGIN = 'https://files.deepseeksvc.com'
+export const DEEPSEEK_PROTOCOL_REVISION = 'web-v0-2026-08-18.22'
 
 export class DeepSeekAuthError extends Error {}
 export class DeepSeekRateLimitError extends Error {}
@@ -199,13 +200,13 @@ function modelType(mode: ConversationMode): 'default' | 'expert' | 'vision' {
   return mode === 'quick' ? 'default' : mode
 }
 
-function attachmentProcessingStatus(value: unknown): 'ready' | 'failed' | 'pending' {
+function attachmentProcessingStatus(value: unknown): 'ready' | 'empty' | 'failed' | 'pending' {
   const status = optionalString(value)?.toUpperCase()
   if (status === 'SUCCESS'
     || status === 'COMPLETED'
-    || status === 'CONTENT_EMPTY'
     || status === 'READY'
     || status === 'FINISHED') return 'ready'
+  if (status === 'CONTENT_EMPTY') return 'empty'
   if (status === 'FAILED' || status === 'ERROR' || status === 'PARSE_FAILED') return 'failed'
   return 'pending'
 }
@@ -265,7 +266,7 @@ function attachmentMimeType(name: string, value: unknown, image: boolean): strin
 const IMAGE_EXTENSIONS = new Set(['avif', 'bmp', 'gif', 'heic', 'heif', 'jpeg', 'jpg', 'png', 'webp'])
 const ATTACHMENT_PREVIEW_KEYS = new Set([
   'content_url', 'download_url', 'file_url', 'image_url', 'object_url', 'preview_url',
-  'raw_url', 'signed_url', 'src', 'thumbnail_url', 'url',
+  'raw_url', 'signed_path', 'signed_url', 'src', 'thumbnail_url', 'url',
 ])
 
 function isImageFileName(name: string): boolean {
@@ -277,6 +278,25 @@ function normalizedAttachmentPreviewUrl(value: string): string | undefined {
   try {
     const parsed = new URL(value, DEEPSEEK_CHAT_ORIGIN)
     return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.toString() : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function deepSeekSignedPathPreviewUrl(value: string): string | undefined {
+  try {
+    const candidate = value.startsWith('/')
+      ? new URL(value.startsWith('/api/') ? value : `/api${value}`, DEEPSEEK_FILE_ORIGIN)
+      : new URL(value)
+    if (candidate.origin !== DEEPSEEK_FILE_ORIGIN || candidate.pathname !== '/api/file') {
+      return undefined
+    }
+    if (optionalString(candidate.searchParams.get('file_id')) === undefined
+      || optionalString(candidate.searchParams.get('state')) === undefined) {
+      return undefined
+    }
+    candidate.searchParams.set('ty', 'p')
+    return candidate.toString()
   } catch {
     return undefined
   }
@@ -294,8 +314,11 @@ function attachmentPreviewUrl(value: unknown, depth = 0): string | undefined {
   if (typeof value !== 'object') return undefined
   const item = value as Record<string, unknown>
   for (const [key, raw] of Object.entries(item)) {
-    if (!ATTACHMENT_PREVIEW_KEYS.has(key.toLowerCase()) || typeof raw !== 'string') continue
-    const candidate = normalizedAttachmentPreviewUrl(raw)
+    const normalizedKey = key.toLowerCase()
+    if (!ATTACHMENT_PREVIEW_KEYS.has(normalizedKey) || typeof raw !== 'string') continue
+    const candidate = normalizedKey === 'signed_path'
+      ? deepSeekSignedPathPreviewUrl(raw)
+      : normalizedAttachmentPreviewUrl(raw)
     if (candidate !== undefined) return candidate
   }
   for (const raw of Object.values(item)) {
@@ -315,7 +338,7 @@ function deepSeekImagePreviewUrl(
     ?? optionalString(item.file_state)
     ?? optionalString(item.preview_state)
   if (state === undefined) return undefined
-  const url = new URL('https://files.deepseeksvc.com/api/file')
+  const url = new URL('/api/file', DEEPSEEK_FILE_ORIGIN)
   url.searchParams.set('file_id', fileId)
   url.searchParams.set('state', state)
   url.searchParams.set('ty', 'p')
@@ -379,6 +402,15 @@ function nestedChatAttachments(value: unknown): ChatAttachment[] {
     }
     if (typeof candidate !== 'object') return
     const item = candidate as Record<string, unknown>
+    if (optionalString(item.type)?.toUpperCase() === 'FILE'
+      && item.content !== null
+      && typeof item.content === 'object'
+      && !Array.isArray(item.content)) {
+      const parsed = chatAttachment({ ...item, ...(item.content as Record<string, unknown>) }, attachments.length)
+      if (parsed !== undefined && !attachments.some(existing => existing.id === parsed.id)) {
+        attachments.push(parsed)
+      }
+    }
     const name = optionalString(item.file_name) ?? optionalString(item.name)
     const fileId = optionalString(item.id) ?? optionalString(item.file_id)
     const mimeType = optionalString(item.mime_type) ?? optionalString(item.content_type)
@@ -1010,7 +1042,7 @@ export class DeepSeekWebAdapter {
         .find(value => value.id === fileId || value.file_id === fileId)
       if (rawFile === undefined) throw new DeepSeekRequestError('找不到这个附件', 404)
       const parsed = chatAttachment(rawFile, 0)
-      sourceUrl = attachmentPreviewUrl(rawFile)
+      sourceUrl = parsed?.previewUrl ?? attachmentPreviewUrl(rawFile)
       mimeType = parsed?.mimeType
       if (sourceUrl !== undefined) this.attachmentPreviewSources.set(fileId, sourceUrl)
     }
@@ -1113,6 +1145,9 @@ export class DeepSeekWebAdapter {
     if (processingStatus === 'failed') {
       throw new DeepSeekRequestError(`DeepSeek 无法解析文件 ${request.name}`, 422)
     }
+    if (processingStatus === 'empty' && request.mode === 'quick') {
+      throw new DeepSeekRequestError('未提取到文字', 422)
+    }
 
     if (isImage && request.mode === 'vision') {
       const forked = bizData(await this.json('/file/fork_file_task', {
@@ -1138,7 +1173,7 @@ export class DeepSeekWebAdapter {
       size: request.bytes.byteLength,
       kind: isImage ? 'image' : 'file',
     })
-    if (processingStatus === 'ready') return result()
+    if (processingStatus === 'ready' || processingStatus === 'empty') return result()
 
     for (let attempt = 0; attempt < 45; attempt += 1) {
       const query = new URLSearchParams({ file_ids: fileId })
@@ -1151,6 +1186,10 @@ export class DeepSeekWebAdapter {
         .find(value => value.id === fileId || value.file_id === fileId)
       const status = attachmentProcessingStatus(file?.status)
       if (status === 'ready') return result()
+      if (status === 'empty') {
+        if (request.mode === 'quick') throw new DeepSeekRequestError('未提取到文字', 422)
+        return result()
+      }
       if (status === 'failed') {
         throw new DeepSeekRequestError(`DeepSeek 无法解析文件 ${request.name}`, 422)
       }

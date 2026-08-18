@@ -66,12 +66,14 @@ interface BridgeHarness {
     stop: string[]
     states: DesktopChatUiState[]
     histories: string[]
+    previews: string[]
     uploads: UploadAttachmentRequest[]
     cancelledUploads: string[]
   }
   setAuth: (auth: AuthStatus) => void
   setAuthLookup: (handler: () => Promise<AuthStatus>) => void
   setPage: (page: ConversationPage) => void
+  setPreview: (handler: (fileId: string) => Promise<{ bytes: ArrayBuffer; mimeType: string }>) => void
   setDetail: (detail: ConversationDetail) => void
   setDelete: (handler: (conversationId: string) => Promise<void>) => void
   setEdit: (handler: (request: EditMessageRequest) => Promise<SendMessageReceipt>) => void
@@ -130,6 +132,10 @@ function createBridgeHarness(): BridgeHarness {
     size: request.bytes.byteLength,
     kind: request.mimeType.startsWith('image/') ? 'image' : 'file',
   })
+  let preview = async (): Promise<{ bytes: ArrayBuffer; mimeType: string }> => ({
+    bytes: new Uint8Array([137, 80, 78, 71]).buffer,
+    mimeType: 'image/png',
+  })
   const calls = {
     edit: [] as EditMessageRequest[],
     regenerate: [] as RegenerateMessageRequest[],
@@ -138,6 +144,7 @@ function createBridgeHarness(): BridgeHarness {
     stop: [] as string[],
     states: [] as DesktopChatUiState[],
     histories: [] as string[],
+    previews: [] as string[],
     uploads: [] as UploadAttachmentRequest[],
     cancelledUploads: [] as string[],
   }
@@ -151,10 +158,10 @@ function createBridgeHarness(): BridgeHarness {
       return detail
     },
     createConversation: async () => ({ id: 'unused', title: 'unused', updatedAt: 0 }),
-    getAttachmentPreview: async () => ({
-      bytes: new Uint8Array([137, 80, 78, 71]).buffer,
-      mimeType: 'image/png',
-    }),
+    getAttachmentPreview: async fileId => {
+      calls.previews.push(fileId)
+      return await preview(fileId)
+    },
     uploadAttachment: async request => {
       calls.uploads.push(request)
       return await upload(request)
@@ -199,6 +206,7 @@ function createBridgeHarness(): BridgeHarness {
     setAuth: value => { auth = value },
     setAuthLookup: handler => { getAuth = handler },
     setPage: value => { page = value },
+    setPreview: handler => { preview = handler },
     setDetail: value => { detail = value },
     setDelete: handler => { remove = handler },
     setEdit: handler => { edit = handler },
@@ -243,6 +251,112 @@ test('controller edits a user turn and truncates the following branch', async ()
     { id: 'user_edit', role: 'user', content: 'Edited question', status: 'complete' },
     { id: 'assistant_edit', role: 'assistant', content: '', status: 'streaming' },
   ])
+  controller.dispose()
+})
+
+test('controller uploads attachments from the message editor and submits changed file ids', async () => {
+  const harness = createBridgeHarness()
+  harness.setDetail({
+    id: 'session_1',
+    title: 'Fixture edit upload',
+    messages: [
+      { id: '1', role: 'user', content: 'Describe this', status: 'complete' },
+      { id: '2', role: 'assistant', content: 'Old answer', status: 'complete' },
+    ],
+  })
+  const controller = new DesktopChatController(harness.bridge, () => {})
+  controller.initialize()
+  await settle()
+  controller.activate('session_1')
+  await settle()
+
+  const progress: string[][] = []
+  const attachments = await controller.uploadEditAttachments([
+    new File([new Uint8Array([137, 80, 78, 71])], 'image.png', { type: 'image/png' }),
+  ], [], batch => {
+    progress.push(batch.map(attachment => attachment.status))
+  })
+  await controller.editMessage('1', 'Describe this image', attachments)
+
+  assert.equal(harness.calls.uploads.length, 1)
+  assert.deepEqual(progress, [['uploading'], ['ready']])
+  assert.equal(attachments[0]?.kind, 'image')
+  assert.match(attachments[0]?.previewUrl ?? '', /^blob:/)
+  assert.deepEqual(harness.calls.edit[0]?.refFileIds, ['file_fixture'])
+  assert.deepEqual(
+    controller.getSnapshot().conversation?.messages[0]?.attachments,
+    attachments.map(({ status: _status, error: _error, ...attachment }) => attachment),
+  )
+  controller.dispose()
+})
+
+test('controller keeps quick-mode extraction failures visible on edit and draft attachments', async () => {
+  const harness = createBridgeHarness()
+  harness.setUpload(async () => { throw new Error('未提取到文字') })
+  harness.setDetail({
+    id: 'session_1',
+    title: 'Fixture extraction failure',
+    messages: [
+      { id: '1', role: 'user', content: 'Describe this', status: 'complete' },
+      { id: '2', role: 'assistant', content: 'Old answer', status: 'complete' },
+    ],
+  })
+  const controller = new DesktopChatController(harness.bridge, () => {})
+  controller.initialize()
+  await settle()
+  controller.activate('session_1')
+  await settle()
+
+  const editProgress: string[][] = []
+  const editAttachments = await controller.uploadEditAttachments([
+    new File([new Uint8Array([1, 2, 3])], 'empty.png', { type: 'image/png' }),
+  ], [], batch => {
+    editProgress.push(batch.map(attachment => attachment.status))
+  })
+  assert.deepEqual(editProgress, [['uploading'], ['error']])
+  assert.equal(editAttachments[0]?.error, '未提取到文字')
+  assert.match(editAttachments[0]?.previewUrl ?? '', /^blob:/)
+
+  await controller.addAttachments([
+    new File([new Uint8Array([1, 2, 3])], 'empty-draft.png', { type: 'image/png' }),
+  ])
+  assert.equal(controller.getSnapshot().attachments[0]?.status, 'error')
+  assert.equal(controller.getSnapshot().attachments[0]?.error, '未提取到文字')
+  assert.equal(controller.getSnapshot().conversationError, undefined)
+  controller.dispose()
+})
+
+test('controller hydrates historical image attachments into local preview URLs', async () => {
+  const harness = createBridgeHarness()
+  harness.setDetail({
+    id: 'session_1',
+    title: 'Fixture historical image',
+    messages: [{
+      id: '1',
+      role: 'user',
+      content: 'Historical image',
+      attachments: [{
+        id: 'file_image',
+        fileId: 'file_image',
+        name: 'image.png',
+        mimeType: 'image/png',
+        size: 4,
+        kind: 'image',
+      }],
+      status: 'complete',
+    }],
+  })
+  const controller = new DesktopChatController(harness.bridge, () => {})
+  controller.initialize()
+  await settle()
+  controller.activate('session_1')
+  await settle()
+
+  assert.deepEqual(harness.calls.previews, ['file_image'])
+  assert.match(
+    controller.getSnapshot().conversation?.messages[0]?.attachments?.[0]?.previewUrl ?? '',
+    /^blob:/,
+  )
   controller.dispose()
 })
 

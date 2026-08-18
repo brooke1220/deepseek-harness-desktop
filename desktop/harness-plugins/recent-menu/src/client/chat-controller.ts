@@ -320,7 +320,8 @@ export class DesktopChatController {
   public async uploadEditAttachments(
     files: readonly File[],
     existingAttachments: readonly ChatAttachment[],
-  ): Promise<ChatAttachment[]> {
+    onProgress: (attachments: readonly DraftAttachment[]) => void = () => {},
+  ): Promise<DraftAttachment[]> {
     if (files.length === 0) return []
     if (this.snapshot.auth.state !== 'signed-in') throw new Error('请先登录 DeepSeek')
     if (this.snapshot.conversationMode === 'expert') throw new Error('专家模式暂不支持文件上传')
@@ -338,41 +339,56 @@ export class DesktopChatController {
     }
 
     const mode = this.snapshot.conversationMode
-    const uploadedAttachments: ChatAttachment[] = []
-    const createdPreviewUrls: string[] = []
-    try {
-      for (const file of files) {
-        const uploadId = crypto.randomUUID()
-        const name = file.name.trim() === '' ? `粘贴的图片-${Date.now()}.png` : file.name
-        const mimeType = attachmentMimeType(file)
-        const previewUrl = typeof URL.createObjectURL === 'function' ? URL.createObjectURL(file) : undefined
-        if (previewUrl !== undefined) createdPreviewUrls.push(previewUrl)
+    const uploadedAttachments: DraftAttachment[] = files.map((file, index) => {
+      const name = file.name.trim() === '' ? `粘贴的图片-${Date.now() + index}.png` : file.name
+      const mimeType = attachmentMimeType(file)
+      const previewUrl = typeof URL.createObjectURL === 'function' ? URL.createObjectURL(file) : undefined
+      return {
+        id: crypto.randomUUID(),
+        name,
+        mimeType,
+        size: file.size,
+        kind: isImageFile(file) ? 'image' : 'file',
+        status: 'uploading',
+        ...(previewUrl === undefined ? {} : { previewUrl }),
+      }
+    })
+    onProgress([...uploadedAttachments])
+    for (const [index, file] of files.entries()) {
+      const pending = uploadedAttachments[index]
+      if (pending === undefined) continue
+      try {
         const queued = this.uploadQueue.then(async () => {
           const uploaded = await this.bridge.uploadAttachment({
-            uploadId,
-            name,
-            mimeType,
+            uploadId: pending.id,
+            name: pending.name,
+            mimeType: pending.mimeType,
             bytes: await file.arrayBuffer(),
             mode,
           })
           return {
-            id: uploadId,
+            ...pending,
             fileId: uploaded.fileId,
             name: uploaded.name,
             mimeType: uploaded.mimeType,
             size: uploaded.size,
             kind: uploaded.kind,
-            ...(previewUrl === undefined ? {} : { previewUrl }),
-          } satisfies ChatAttachment
+            status: 'ready' as const,
+            error: undefined,
+          } satisfies DraftAttachment
         })
         this.uploadQueue = queued.then(() => {}, () => {})
-        uploadedAttachments.push(await queued)
+        uploadedAttachments[index] = await queued
+      } catch (error) {
+        uploadedAttachments[index] = {
+          ...pending,
+          status: 'error',
+          error: errorMessage(error),
+        }
       }
-      return uploadedAttachments
-    } catch (error) {
-      for (const previewUrl of createdPreviewUrls) URL.revokeObjectURL(previewUrl)
-      throw error
+      onProgress([...uploadedAttachments])
     }
+    return uploadedAttachments
   }
 
   public retainAttachmentPreviews(attachments: readonly ChatAttachment[]): void {
@@ -381,6 +397,10 @@ export class DesktopChatController {
         this.retainedAttachmentPreviewUrls.add(attachment.previewUrl)
       }
     }
+  }
+
+  public cancelEditAttachmentUpload(uploadId: string): void {
+    void this.bridge.cancelAttachmentUpload(uploadId).catch(() => {})
   }
 
   public releaseAttachmentPreviews(attachments: readonly ChatAttachment[]): void {
@@ -548,6 +568,15 @@ export class DesktopChatController {
       if (remoteMessage === undefined) throw new Error('找不到要编辑的消息，请刷新对话后重试')
       const originalAttachments = edited.attachments ?? []
       const submittedAttachments = attachments ?? originalAttachments
+      const persistedAttachments = attachments?.map(attachment => ({
+        id: attachment.id,
+        ...(attachment.fileId === undefined ? {} : { fileId: attachment.fileId }),
+        name: attachment.name,
+        mimeType: attachment.mimeType,
+        size: attachment.size,
+        kind: attachment.kind,
+        ...(attachment.previewUrl === undefined ? {} : { previewUrl: attachment.previewUrl }),
+      } satisfies ChatAttachment))
       const attachmentsChanged = attachments !== undefined && (
         submittedAttachments.length !== originalAttachments.length
         || submittedAttachments.some((attachment, index) => attachment.id !== originalAttachments[index]?.id)
@@ -570,7 +599,7 @@ export class DesktopChatController {
         messageId,
         source,
         selectionRevision,
-        attachments,
+        persistedAttachments,
       )
     } catch (error) {
       if (accountRevision === this.accountRevision
@@ -1356,7 +1385,8 @@ export class DesktopChatController {
       if (accountRevision !== this.accountRevision) return
       const message = errorMessage(error)
       this.replaceAttachment(id, attachment => ({ ...attachment, status: 'error', error: message }))
-      if (this.snapshot.attachments.some(attachment => attachment.id === id)) {
+      if (message !== '未提取到文字'
+        && this.snapshot.attachments.some(attachment => attachment.id === id)) {
         this.patch({ conversationError: message })
       }
     }

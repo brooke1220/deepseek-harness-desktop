@@ -130,6 +130,7 @@
   position: absolute;
   top: 4px;
   right: 4px;
+  z-index: 3;
   display: inline-flex;
   width: 22px;
   height: 22px;
@@ -166,6 +167,43 @@
   width: 54px;
   height: 54px;
   border-radius: 5px;
+}
+
+.messageAttachmentList[data-placement='editor'] .messageAttachmentCard[data-status='error'] {
+  border-color: var(--dsw-alias-state-error-primary, #d73535);
+}
+
+.messageAttachmentProgress {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  z-index: 2;
+  display: inline-flex;
+  width: 20px;
+  height: 20px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: rgb(255 255 255 / 90%);
+  color: var(--dsw-alias-state-business-primary, #4176e6);
+}
+
+.messageAttachmentProgress > svg { animation: spin 900ms linear infinite; }
+
+.messageAttachmentImageError {
+  position: absolute;
+  inset: 4px;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 5px;
+  border-radius: 5px;
+  background: rgb(42 46 52 / 72%);
+  color: #fff;
+  font-size: 11px;
+  line-height: 15px;
+  text-align: center;
 }
 
 .messageFileIcon {
@@ -455,6 +493,22 @@ a.source:hover > span { color: var(--dsw-alias-state-business-primary, #4176e6);
 .attachmentSpinner { position: absolute; right: 7px; bottom: 7px; color: var(--dsw-alias-state-business-primary, #4176e6); animation: spin 900ms linear infinite; }
 .attachmentCard[data-kind='image'] .attachmentInfo { display: none; }
 .attachmentCard[data-kind='image'] .attachmentSpinner { right: 7px; bottom: 7px; padding: 2px; border-radius: 50%; background: rgb(255 255 255 / 88%); }
+
+.attachmentImageError {
+  position: absolute;
+  inset: 4px;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 5px;
+  border-radius: 5px;
+  background: rgb(42 46 52 / 72%);
+  color: #fff;
+  font-size: 11px;
+  line-height: 15px;
+  text-align: center;
+}
 
 .attachmentPreviewDialog {
   width: min(960px, calc(100vw - 48px));
