@@ -13,6 +13,7 @@ import type {
   RegenerateMessageRequest,
   SendMessageReceipt,
   SendMessageRequest,
+  SetMessageFeedbackRequest,
   UploadAttachmentRequest,
   UploadedAttachment,
 } from '../shared/deepseek-chat'
@@ -39,6 +40,9 @@ const chat: DeepSeekChatBridge = {
   ),
   createConversation: (): Promise<ConversationSummary> => (
     ipcRenderer.invoke(DEEPSEEK_CHAT_IPC.createConversation)
+  ),
+  setMessageFeedback: (request: SetMessageFeedbackRequest): Promise<void> => (
+    ipcRenderer.invoke(DEEPSEEK_CHAT_IPC.setMessageFeedback, request)
   ),
   getAttachmentPreview: (fileId: string): Promise<AttachmentPreviewData> => (
     ipcRenderer.invoke(DEEPSEEK_CHAT_IPC.getAttachmentPreview, fileId)

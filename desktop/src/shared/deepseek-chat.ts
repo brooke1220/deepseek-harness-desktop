@@ -5,6 +5,7 @@ export const DEEPSEEK_CHAT_IPC = {
   listConversations: 'deepseek-chat:list-conversations',
   getConversation: 'deepseek-chat:get-conversation',
   createConversation: 'deepseek-chat:create-conversation',
+  setMessageFeedback: 'deepseek-chat:set-message-feedback',
   getAttachmentPreview: 'deepseek-chat:get-attachment-preview',
   uploadAttachment: 'deepseek-chat:upload-attachment',
   cancelAttachmentUpload: 'deepseek-chat:cancel-attachment-upload',
@@ -62,6 +63,17 @@ export interface ChatMessage {
   error?: string | undefined
   branchIndex?: number | undefined
   branchCount?: number | undefined
+  feedback?: MessageFeedback | undefined
+}
+
+export type MessageFeedback = 'GOOD' | 'BAD'
+
+export interface SetMessageFeedbackRequest {
+  conversationId: string
+  messageId: string
+  feedbackType: MessageFeedback | null
+  feedbackTag?: string | undefined
+  description?: string | undefined
 }
 
 export interface ConversationDetail {
@@ -239,6 +251,7 @@ export interface DeepSeekChatBridge {
   listConversations: (cursor?: string) => Promise<ConversationPage>
   getConversation: (conversationId: string) => Promise<ConversationDetail>
   createConversation: () => Promise<ConversationSummary>
+  setMessageFeedback: (request: SetMessageFeedbackRequest) => Promise<void>
   getAttachmentPreview: (fileId: string) => Promise<AttachmentPreviewData>
   uploadAttachment: (request: UploadAttachmentRequest) => Promise<UploadedAttachment>
   cancelAttachmentUpload: (uploadId: string) => Promise<void>

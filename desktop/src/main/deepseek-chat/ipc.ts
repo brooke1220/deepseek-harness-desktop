@@ -8,6 +8,7 @@ import {
   validateId,
   validateRegenerateMessageRequest,
   validateSendRequest,
+  validateSetMessageFeedbackRequest,
   validateTitle,
   validateUiState,
   validateUploadAttachmentRequest,
@@ -42,6 +43,9 @@ export function registerDeepSeekChatIpc(
     service.getConversation(validateId(value, '对话 ID'))
   ))
   handle(DEEPSEEK_CHAT_IPC.createConversation, () => service.createConversation())
+  handle(DEEPSEEK_CHAT_IPC.setMessageFeedback, (_event, value: unknown) => (
+    service.setMessageFeedback(validateSetMessageFeedbackRequest(value))
+  ))
   handle(DEEPSEEK_CHAT_IPC.getAttachmentPreview, (_event, value: unknown) => (
     service.getAttachmentPreview(validateId(value, '文件 ID'))
   ))

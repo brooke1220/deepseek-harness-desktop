@@ -5,6 +5,7 @@ import type {
   EditMessageRequest,
   RegenerateMessageRequest,
   SendMessageRequest,
+  SetMessageFeedbackRequest,
   UploadAttachmentRequest,
 } from '../../shared/deepseek-chat'
 
@@ -15,8 +16,10 @@ const MAX_TITLE_LENGTH = 200
 const MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024
 const MAX_ATTACHMENT_NAME_LENGTH = 255
 const MAX_ATTACHMENT_COUNT = 50
+const MAX_FEEDBACK_DESCRIPTION_LENGTH = 2_000
 const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/
 const MIME_TYPE_PATTERN = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/i
+const FEEDBACK_TAG_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/
 
 export function assertHarnessOrigin(senderUrl: string, harnessUrl: string | undefined): void {
   if (harnessUrl === undefined) throw new Error('Harness 尚未就绪')
@@ -149,6 +152,40 @@ export function validateRegenerateMessageRequest(value: unknown): RegenerateMess
     conversationId: validateId(candidate.conversationId, '对话 ID'),
     messageId: validateId(candidate.messageId, '消息 ID'),
     options: validateOptions(candidate.options),
+  }
+}
+
+export function validateSetMessageFeedbackRequest(value: unknown): SetMessageFeedbackRequest {
+  if (value === null || typeof value !== 'object') throw new Error('消息反馈请求无效')
+  const candidate = value as Record<string, unknown>
+  const feedbackType = candidate.feedbackType
+  if (feedbackType !== 'GOOD' && feedbackType !== 'BAD' && feedbackType !== null) {
+    throw new Error('消息反馈类型无效')
+  }
+  if (feedbackType !== 'BAD'
+    && (candidate.feedbackTag !== undefined || candidate.description !== undefined)) {
+    throw new Error('只有不喜欢反馈可以包含原因')
+  }
+  let feedbackTag: string | undefined
+  if (candidate.feedbackTag !== undefined) {
+    if (typeof candidate.feedbackTag !== 'string' || !FEEDBACK_TAG_PATTERN.test(candidate.feedbackTag)) {
+      throw new Error('消息反馈标签无效')
+    }
+    feedbackTag = candidate.feedbackTag
+  }
+  let description: string | undefined
+  if (candidate.description !== undefined) {
+    if (typeof candidate.description !== 'string') throw new Error('消息反馈描述无效')
+    const normalized = candidate.description.trim()
+    if (normalized.length > MAX_FEEDBACK_DESCRIPTION_LENGTH) throw new Error('消息反馈描述过长')
+    if (normalized !== '') description = normalized
+  }
+  return {
+    conversationId: validateId(candidate.conversationId, '对话 ID'),
+    messageId: validateId(candidate.messageId, '消息 ID'),
+    feedbackType,
+    ...(feedbackTag === undefined ? {} : { feedbackTag }),
+    ...(description === undefined ? {} : { description }),
   }
 }
 
