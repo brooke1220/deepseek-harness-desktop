@@ -239,17 +239,27 @@ function UserMessageView({
             }}
           />
           <div className={css.userEditorActions}>
+            <Tooltip label="文件功能即将支持" side="bottom" delayMs={500}>
+              <button
+                type="button"
+                className={css.userEditorAttachment}
+                aria-label="添加文件"
+                disabled
+              >
+                <IconPaperclipOutline16 size={18} />
+              </button>
+            </Tooltip>
             <Button
-              size="sm"
               variant="outline"
+              className={css.userEditorCancel!}
               disabled={editPending}
               onClick={() => { setEditing(false); setEditValue(message.content) }}
             >
               取消
             </Button>
             <Button
-              size="sm"
               variant="primary"
+              className={css.userEditorSend!}
               disabled={editPending || editValue.trim() === ''}
               onClick={() => { void submit() }}
             >

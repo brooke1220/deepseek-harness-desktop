@@ -125,32 +125,53 @@
 .messageActionButton:focus-visible { outline: 2px solid var(--dsw-alias-focus-ring, #4d6bfe); outline-offset: 1px; }
 
 .userEditor {
-  width: min(72%, 620px);
-  padding: 12px;
+  width: min(100%, 752px);
+  align-self: center;
+  padding: 14px 8px 10px 14px;
   box-sizing: border-box;
-  border: 1px solid #c8d4fc;
-  border-radius: 10px;
-  background: var(--dsw-alias-interactive-bg-selected, #eef2ff);
+  border: 1px solid #4d6bfe;
+  border-radius: 20px;
+  background: var(--dsw-alias-bg-base, #fff);
 }
 
 .userEditor textarea {
   display: block;
   width: 100%;
-  min-height: 112px;
+  min-height: 184px;
   max-height: 320px;
-  padding: 0;
+  padding: 0 6px 0 0;
+  box-sizing: border-box;
   overflow-y: auto;
-  resize: vertical;
+  resize: none;
   border: 0;
   outline: none;
   background: transparent;
   color: var(--dsw-alias-label-primary, #292c33);
   font: inherit;
-  font-size: 15px;
+  font-size: 16px;
   line-height: 24px;
 }
 
-.userEditorActions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
+.userEditorActions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 8px; }
+
+.userEditorAttachment {
+  display: inline-flex;
+  width: 36px;
+  height: 36px;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: 18px;
+  background: transparent;
+  color: var(--dsw-alias-label-primary, #292c33);
+}
+
+.userEditorAttachment:disabled { cursor: not-allowed; opacity: 1; }
+.userEditorCancel { min-width: 58px; }
+.userEditorActions .userEditorSend { min-width: 58px; background: #4d6bfe; color: #fff; }
+.userEditorActions .userEditorSend:hover:not(:disabled) { background: #3d63f5; }
 
 .feedbackDialog {
   width: min(380px, 100%);
@@ -209,6 +230,7 @@
 .feedbackTextarea::placeholder { color: #9ca1aa; }
 .feedbackTextarea:focus { border-color: #4d6bfe; }
 .feedbackFooter { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
+.feedbackFooter button { min-width: 72px; }
 
 .feedbackReason:focus-visible {
   outline: 2px solid var(--dsw-alias-focus-ring, #4d6bfe);
@@ -386,7 +408,7 @@ a.source:hover > span { color: var(--dsw-alias-brand-primary, #4d6bfe); }
   .header { padding-inline: 16px 12px; }
   .messages { width: calc(100% - 28px); padding-top: 24px; }
   .userBubble { max-width: 88%; }
-  .userEditor { width: min(88%, 620px); }
+  .userEditor { width: 100%; }
   .sourceList { grid-template-columns: minmax(0, 1fr); }
   .composerBand { padding-inline: 14px; }
   .composer { min-height: 118px; }
