@@ -40,6 +40,18 @@
               "elapsed_secs": 13
             },
             {
+              "id": "fragment_search",
+              "type": "SEARCH",
+              "content": "[fixture search metadata]",
+              "results": [
+                {
+                  "title": "Fixture source",
+                  "url": "https://example.test/source",
+                  "snippet": "Fixture snippet"
+                }
+              ]
+            },
+            {
               "id": "fragment_response",
               "type": "RESPONSE",
               "content": "[fixture assistant text]"
@@ -50,13 +62,6 @@
               "content": "[fixture warning]",
               "style": "WARNING",
               "hide_on_wip": true
-            }
-          ],
-          "search_results": [
-            {
-              "title": "Fixture source",
-              "url": "https://example.test/source",
-              "snippet": "Fixture snippet"
             }
           ]
         },

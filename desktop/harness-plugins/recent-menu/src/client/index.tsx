@@ -9,6 +9,7 @@ import {
   IconEllipsisOutline16,
   IconNewChatOutline16,
   IconSearchOutline16,
+  IconSettingsOutline16,
   IconTrashOutline16,
   Menu,
   Modal,
@@ -441,6 +442,16 @@ function RecentMenu({ wide, controller }: RecentMenuProps) {
           </div>
         </div>
         <div className={`${css.headerActions} ${searchExpanded ? css.headerActionsHidden : ''}`}>
+          <Tooltip label="本地 API 设置" side="bottom" delayMs={500}>
+            <button
+              type="button"
+              className={css.iconButton}
+              aria-label="打开本地 API 设置"
+              onClick={() => { void window.desktop.gateway.openSettings() }}
+            >
+              <IconSettingsOutline16 size={16} />
+            </button>
+          </Tooltip>
           <Tooltip label="新建纯对话" side="bottom" delayMs={500}>
             <button
               type="button"

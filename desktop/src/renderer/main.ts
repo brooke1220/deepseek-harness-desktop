@@ -1,4 +1,6 @@
 import './style.css'
+import type { OpenAIGatewayBridge } from '../shared/openai-gateway'
+import { renderApiSettings } from './api-settings'
 
 interface HarnessStatus {
   state: 'starting' | 'ready' | 'stopped' | 'error'
@@ -14,12 +16,17 @@ declare global {
     desktop: {
       getHarnessStatus: () => Promise<HarnessStatus | undefined>
       onHarnessStatus: (listener: (status: HarnessStatus) => void) => () => void
+      gateway: OpenAIGatewayBridge
     }
   }
 }
 
 const appRoot = document.querySelector<HTMLDivElement>('#app')
 if (appRoot === null) throw new Error('Desktop renderer root is missing')
+
+if (new URLSearchParams(window.location.search).get('view') === 'api-settings') {
+  renderApiSettings(appRoot, window.desktop.gateway)
+} else {
 
 appRoot.innerHTML = `
   <main class="workspace">
@@ -70,3 +77,4 @@ window.desktop.onHarnessStatus(render)
 void window.desktop.getHarnessStatus().then(status => {
   if (status !== undefined) render(status)
 })
+}

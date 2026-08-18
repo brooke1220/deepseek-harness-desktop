@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import type { Session } from 'electron'
 import {
   projectChatMessages,
@@ -19,7 +20,7 @@ export const DEEPSEEK_CHAT_ORIGIN = 'https://chat.deepseek.com'
 export const DEEPSEEK_SIGN_IN_URL = `${DEEPSEEK_CHAT_ORIGIN}/sign_in`
 export const DEEPSEEK_API_BASE = `${DEEPSEEK_CHAT_ORIGIN}/api/v0`
 const DEEPSEEK_FILE_ORIGIN = 'https://files.deepseeksvc.com'
-export const DEEPSEEK_PROTOCOL_REVISION = 'web-v0-2026-08-18.24'
+export const DEEPSEEK_PROTOCOL_REVISION = 'web-v0-2026-08-18.26'
 
 export class DeepSeekAuthError extends Error {}
 export class DeepSeekRateLimitError extends Error {}
@@ -65,6 +66,14 @@ export type SolveDeepSeekPow = (
 export interface FetchedConversation {
   detail: ConversationDetail
   lastMessageId: WireMessageId | null
+}
+
+export interface DeepSeekWebModelConfig {
+  modelType: string
+  inputCharacterLimit?: number | undefined
+  outputTokenLimit?: number | undefined
+  thinking: boolean
+  search: boolean
 }
 
 function record(value: unknown, label: string): Record<string, unknown> {
@@ -148,7 +157,24 @@ function envelope(value: unknown): ApiEnvelope {
 
 function bizData(value: unknown): Record<string, unknown> {
   const parsed = envelope(value)
-  return record(record(parsed.data, 'response.data').biz_data, 'response.data.biz_data')
+  const data = record(parsed.data, 'response.data')
+  if (data.biz_data === null || typeof data.biz_data !== 'object' || Array.isArray(data.biz_data)) {
+    const rawCode = data.biz_code
+    const code = typeof rawCode === 'string' || typeof rawCode === 'number'
+      ? String(rawCode).replace(/[\u0000-\u001f\u007f]+/g, ' ').slice(0, 80)
+      : undefined
+    const message = optionalString(data.biz_msg)
+      ?.replace(/[\u0000-\u001f\u007f]+/g, ' ')
+      .trim()
+      .slice(0, 240)
+    const detail = [code === undefined ? undefined : `code ${code}`, message]
+      .filter(item => item !== undefined && item !== '')
+      .join(': ')
+    throw new DeepSeekProtocolError(
+      `DeepSeek business data is unavailable${detail === '' ? '' : ` (${detail})`} (${DEEPSEEK_PROTOCOL_REVISION})`,
+    )
+  }
+  return data.biz_data as Record<string, unknown>
 }
 
 function powChallenge(
@@ -444,6 +470,7 @@ interface ParsedMessageFragments {
   content?: string | undefined
   reasoning?: string | undefined
   reasoningDurationSeconds?: number | undefined
+  sources?: ChatSource[] | undefined
 }
 
 function messageFragments(
@@ -459,6 +486,7 @@ function messageFragments(
   }
   const content: string[] = []
   const reasoning: string[] = []
+  const sources: ChatSource[] = []
   let reasoningDurationSeconds: number | undefined
   value.forEach((candidate, fragmentIndex) => {
     const fragment = record(candidate, `message[${index}].fragments[${fragmentIndex}]`)
@@ -467,6 +495,25 @@ function messageFragments(
       `message[${index}].fragments[${fragmentIndex}].type`,
     )
     if (type === 'TIP' || type === 'FILE') return
+    if (type === 'SEARCH' && role === 'assistant') {
+      const results = fragment.results ?? fragment.search_results ?? fragment.sources
+      if (results !== undefined) {
+        if (!Array.isArray(results)) {
+          throw new DeepSeekProtocolError(
+            `message[${index}].fragments[${fragmentIndex}] search results are not an array (${DEEPSEEK_PROTOCOL_REVISION})`,
+          )
+        }
+        for (const candidate of results) {
+          const parsed = source(candidate)
+          if (!sources.some(existing => existing.url === parsed.url)) sources.push(parsed)
+        }
+      }
+      if (fragment.result !== undefined) {
+        const parsed = source(fragment.result)
+        if (!sources.some(existing => existing.url === parsed.url)) sources.push(parsed)
+      }
+      return
+    }
     const text = structuredText(fragment.content) ?? ''
     if (type === 'REQUEST' && role === 'user') {
       content.push(text)
@@ -492,6 +539,7 @@ function messageFragments(
     ...(joinedContent === '' ? {} : { content: joinedContent }),
     ...(joinedReasoning === '' ? {} : { reasoning: joinedReasoning }),
     ...(reasoningDurationSeconds === undefined ? {} : { reasoningDurationSeconds }),
+    ...(sources.length === 0 ? {} : { sources }),
   }
 }
 
@@ -508,7 +556,7 @@ function message(
     )
   }
   const sourcesValue = item.search_results ?? item.sources
-  const sources = Array.isArray(sourcesValue) ? sourcesValue.map(source) : undefined
+  const directSources = Array.isArray(sourcesValue) ? sourcesValue.map(source) : []
   const attachmentsValue = item.files ?? item.ref_files ?? item.attachments ?? item.reference_files
   const directAttachments = Array.isArray(attachmentsValue)
     ? attachmentsValue.flatMap((value, attachmentIndex) => {
@@ -529,6 +577,10 @@ function message(
       ? String(messageId(rawParentId, `message[${index}].parent_id`))
       : undefined
   const fragments = messageFragments(item.fragments, index, role)
+  const sources = [...directSources, ...(fragments.sources ?? [])]
+    .filter((candidate, sourceIndex, all) => (
+      all.findIndex(existing => existing.url === candidate.url) === sourceIndex
+    ))
   const content = structuredText(item.content) ?? fragments.content ?? ''
   const reasoning = optionalString(item.thinking_content) ?? fragments.reasoning
   const feedback = messageFeedback(item.feedback_type, index)
@@ -549,7 +601,7 @@ function message(
       ...(fragments.reasoningDurationSeconds === undefined
         ? {}
         : { reasoningDurationSeconds: fragments.reasoningDurationSeconds }),
-      ...(sources === undefined || sources.length === 0 ? {} : { sources }),
+      ...(sources.length === 0 ? {} : { sources }),
       ...(attachments.length === 0 ? {} : { attachments }),
       ...(feedback === undefined ? {} : { feedback }),
       status: 'complete',
@@ -948,6 +1000,7 @@ export function decodeCompletionFrame(data: string): CompletionDelta[] {
 
 export class DeepSeekWebAdapter {
   private readonly attachmentPreviewSources = new Map<string, string>()
+  private readonly fallbackDeviceId = randomUUID()
 
   public constructor(
     private readonly browserSession: Session,
@@ -1026,10 +1079,54 @@ export class DeepSeekWebAdapter {
     }
   }
 
-  public async createConversation(): Promise<ConversationSummary> {
+  public async listEnabledModels(signal?: AbortSignal): Promise<DeepSeekWebModelConfig[]> {
+    const capturedDeviceId = optionalString(this.getAuthHeaders()['x-device-id'])
+    const query = new URLSearchParams({
+      did: capturedDeviceId ?? this.fallbackDeviceId,
+      scope: 'model',
+    })
+    const data = bizData(await this.json(`/client/settings?${query.toString()}`, { signal }))
+    const settings = record(data.settings, 'model settings')
+    const modelConfigs = record(settings.model_configs, 'model settings.model_configs').value
+    if (!Array.isArray(modelConfigs)) {
+      throw new DeepSeekProtocolError(`model_configs is not an array (${DEEPSEEK_PROTOCOL_REVISION})`)
+    }
+    const result: DeepSeekWebModelConfig[] = []
+    for (let index = 0; index < modelConfigs.length; index += 1) {
+      const config = record(modelConfigs[index], `model_configs[${index}]`)
+      if (config.enabled !== true) continue
+      const modelTypeValue = optionalString(config.model_type)
+      if (modelTypeValue === undefined) continue
+      const inputCharacterLimit = typeof config.input_character_limit === 'number'
+        && Number.isFinite(config.input_character_limit)
+        && config.input_character_limit > 0
+        ? Math.floor(config.input_character_limit)
+        : undefined
+      const rawOutputLimit = config.output_token_limit ?? config.max_output_tokens
+      const outputTokenLimit = typeof rawOutputLimit === 'number'
+        && Number.isFinite(rawOutputLimit)
+        && rawOutputLimit > 0
+        ? Math.floor(rawOutputLimit)
+        : undefined
+      result.push({
+        modelType: modelTypeValue,
+        ...(inputCharacterLimit === undefined ? {} : { inputCharacterLimit }),
+        ...(outputTokenLimit === undefined ? {} : { outputTokenLimit }),
+        thinking: config.think_feature !== undefined && config.think_feature !== null,
+        search: config.search_feature !== undefined && config.search_feature !== null,
+      })
+    }
+    if (result.length === 0) {
+      throw new DeepSeekProtocolError(`no enabled models were returned (${DEEPSEEK_PROTOCOL_REVISION})`)
+    }
+    return result
+  }
+
+  public async createConversation(signal?: AbortSignal): Promise<ConversationSummary> {
     const data = bizData(await this.json('/chat_session/create', {
       method: 'POST',
       body: JSON.stringify({ character_id: null }),
+      signal,
     }))
     const chatSession = record(data.chat_session, 'created chat_session')
     return {
@@ -1124,10 +1221,11 @@ export class DeepSeekWebAdapter {
     })
   }
 
-  public async deleteConversation(conversationId: string): Promise<void> {
+  public async deleteConversation(conversationId: string, signal?: AbortSignal): Promise<void> {
     await this.json('/chat_session/delete', {
       method: 'POST',
       body: JSON.stringify({ chat_session_id: conversationId }),
+      signal,
     })
   }
 
@@ -1141,10 +1239,32 @@ export class DeepSeekWebAdapter {
     signal: AbortSignal,
     onDelta: (event: CompletionDelta) => void,
   ): Promise<void> {
+    await this.completeWithModelType(
+      conversationId,
+      parentMessageId,
+      prompt,
+      options,
+      modelType(mode),
+      refFileIds,
+      signal,
+      onDelta,
+    )
+  }
+
+  public async completeWithModelType(
+    conversationId: string,
+    parentMessageId: WireMessageId | null,
+    prompt: string,
+    options: ChatOptions,
+    selectedModelType: string,
+    refFileIds: readonly string[],
+    signal: AbortSignal,
+    onDelta: (event: CompletionDelta) => void,
+  ): Promise<void> {
     await this.streamCompletion('/chat/completion', {
       chat_session_id: conversationId,
       parent_message_id: parentMessageId,
-      model_type: parentMessageId === null ? modelType(mode) : null,
+      model_type: parentMessageId === null ? selectedModelType : null,
       prompt,
       ref_file_ids: [...refFileIds],
       thinking_enabled: options.thinkingEnabled,

@@ -15,11 +15,13 @@ import {
   type SendMessageReceipt,
   type UploadedAttachment,
 } from '../../../../src/shared/deepseek-chat'
+import type { OpenAIGatewayBridge } from '../../../../src/shared/openai-gateway'
 
 declare global {
   interface Window {
     desktop: {
       chat: DeepSeekChatBridge
+      gateway: OpenAIGatewayBridge
     }
   }
 }

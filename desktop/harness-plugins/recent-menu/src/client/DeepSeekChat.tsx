@@ -1,12 +1,14 @@
 import {
   type ReactNode,
   type RefObject,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
   useState,
   useSyncExternalStore,
 } from 'react'
+import { createPortal } from 'react-dom'
 import type {
   ChatAttachment,
   ChatMessage,
@@ -31,8 +33,10 @@ import {
   IconLikeFill16,
   IconLikeOutline16,
   IconLoadingOutline16,
+  IconLinkOutline14,
   IconPaperclipOutline16,
   IconRefreshOutline16,
+  IconSearchOutline16,
   IconSendOutline16,
   IconStopFill16,
   IconThinkOutline14,
@@ -351,6 +355,18 @@ function safeSourceUrl(source: ChatSource): string | undefined {
   }
 }
 
+function sourceSiteName(source: ChatSource): string {
+  const href = safeSourceUrl(source)
+  if (href === undefined) return '网页来源'
+  return new URL(href).hostname.replace(/^www\./, '') || '网页来源'
+}
+
+function sourceFaviconUrl(source: ChatSource): string | undefined {
+  const href = safeSourceUrl(source)
+  if (href === undefined) return undefined
+  return new URL('/favicon.ico', new URL(href).origin).href
+}
+
 function Reasoning({ message }: { message: ChatMessage }) {
   const running = message.status === 'streaming'
   const [open, setOpen] = useState(running)
@@ -386,25 +402,171 @@ function Reasoning({ message }: { message: ChatMessage }) {
   )
 }
 
-function Sources({ sources }: { sources: ChatSource[] }) {
+function SourceFavicon({ source }: { source: ChatSource }) {
+  const faviconUrl = sourceFaviconUrl(source)
+  const [failed, setFailed] = useState(false)
+  useEffect(() => { setFailed(false) }, [faviconUrl])
   return (
-    <section className={css.sources} aria-label="参考来源">
-      <h3>参考来源</h3>
-      <div className={css.sourceList}>
-        {sources.map((source, index) => {
-          const href = safeSourceUrl(source)
-          const content = (
-            <>
-              <span>{source.title}</span>
-              {source.snippet !== undefined && <small>{source.snippet}</small>}
-            </>
-          )
-          return href === undefined
-            ? <div key={`${source.title}-${index}`} className={css.source}>{content}</div>
-            : <a key={`${href}-${index}`} className={css.source} href={href} target="_blank" rel="noreferrer">{content}</a>
-        })}
-      </div>
-    </section>
+    <span className={css.sourceFavicon} aria-hidden="true">
+      <IconGlobeOutline14 size={11} />
+      {faviconUrl !== undefined && !failed && (
+        <img
+          src={faviconUrl}
+          alt=""
+          loading="lazy"
+          referrerPolicy="no-referrer"
+          onError={() => { setFailed(true) }}
+        />
+      )}
+    </span>
+  )
+}
+
+function SourceFaviconStack({ sources }: { sources: readonly ChatSource[] }) {
+  return (
+    <span className={css.sourceFaviconStack} aria-hidden="true">
+      {sources.slice(0, 3).map((source, index) => (
+        <SourceFavicon key={`${source.url}-${index}`} source={source} />
+      ))}
+    </span>
+  )
+}
+
+function SourcePanel({ sources, onClose }: { sources: ChatSource[]; onClose: () => void }) {
+  const panel = useRef<HTMLElement>(null)
+  const closeButton = useRef<HTMLButtonElement>(null)
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        onClose()
+        return
+      }
+      if (event.key !== 'Tab') return
+      const focusable = Array.from(
+        panel.current?.querySelectorAll<HTMLElement>('a[href], button:not(:disabled)') ?? [],
+      )
+      const first = focusable[0]
+      const last = focusable.at(-1)
+      if (first === undefined || last === undefined) return
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault()
+        last.focus()
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault()
+        first.focus()
+      }
+    }
+    document.addEventListener('keydown', onKeyDown)
+    closeButton.current?.focus({ preventScroll: true })
+    return () => { document.removeEventListener('keydown', onKeyDown) }
+  }, [onClose])
+
+  return createPortal(
+    <div
+      className={css.sourcePanelLayer}
+      role="presentation"
+      onMouseDown={event => {
+        if (event.target === event.currentTarget) onClose()
+      }}
+    >
+      <aside
+        ref={panel}
+        className={css.sourcePanel}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="deepseek-search-results-title"
+      >
+        <header className={css.sourcePanelHeader}>
+          <h2 id="deepseek-search-results-title">搜索结果</h2>
+          <button ref={closeButton} type="button" aria-label="关闭搜索结果" onClick={onClose}>
+            <IconCloseOutline16 size={18} />
+          </button>
+        </header>
+        <ol className={css.sourcePanelList}>
+          {sources.map((source, index) => {
+            const href = safeSourceUrl(source)
+            const content = (
+              <>
+                <div className={css.sourcePanelMeta}>
+                  <SourceFavicon source={source} />
+                  <span title={sourceSiteName(source)}>{sourceSiteName(source)}</span>
+                  <span className={css.sourcePanelIndex}>{index + 1}</span>
+                </div>
+                <strong>{source.title}</strong>
+                {source.snippet !== undefined && <p>{source.snippet}</p>}
+              </>
+            )
+            return (
+              <li key={`${source.url}-${index}`}>
+                {href === undefined
+                  ? <div className={css.sourcePanelResult}>{content}</div>
+                  : (
+                    <a
+                      className={css.sourcePanelResult}
+                      href={href}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      {content}
+                    </a>
+                  )}
+              </li>
+            )
+          })}
+        </ol>
+      </aside>
+    </div>,
+    document.body,
+  )
+}
+
+function Sources({
+  sources,
+  streaming,
+  children,
+}: {
+  sources: ChatSource[]
+  streaming: boolean
+  children: ReactNode
+}) {
+  const [open, setOpen] = useState(false)
+  const trigger = useRef<HTMLButtonElement | null>(null)
+  const openPanel = (button: HTMLButtonElement): void => {
+    trigger.current = button
+    setOpen(true)
+  }
+  const closePanel = useCallback((): void => {
+    setOpen(false)
+    requestAnimationFrame(() => { trigger.current?.focus({ preventScroll: true }) })
+  }, [])
+  return (
+    <>
+      <button
+        type="button"
+        className={css.searchReadStatus}
+        aria-label={`打开搜索结果，已阅读 ${sources.length} 个网页`}
+        onClick={event => { openPanel(event.currentTarget) }}
+      >
+        <IconSearchOutline16 size={15} />
+        <span>已阅读 {sources.length} 个网页</span>
+        <SourceFaviconStack sources={sources} />
+      </button>
+      {children}
+      {!streaming && (
+        <button
+          type="button"
+          className={css.sourceTrigger}
+          aria-label={`打开 ${sources.length} 个网页搜索结果`}
+          onClick={event => { openPanel(event.currentTarget) }}
+        >
+          <SourceFaviconStack sources={sources} />
+          <IconLinkOutline14 size={13} />
+          <span>{sources.length} 个网页</span>
+        </button>
+      )}
+      {open && <SourcePanel sources={sources} onClose={closePanel} />}
+    </>
   )
 }
 
@@ -736,6 +898,20 @@ function AssistantMessageView({
   const feedbackTextarea = useRef<HTMLTextAreaElement>(null)
   const streaming = message.status === 'streaming'
   const content = stripDeepSeekCitationMarkers(message.content)
+  const answer = (
+    <>
+      {message.content !== '' && (
+        <MarkdownText
+          text={content}
+          streaming={streaming}
+          codeLabels={{ copyLabel: '复制', copiedLabel: '已复制' }}
+        />
+      )}
+      {streaming && message.content === '' && message.reasoning === undefined && (
+        <div className={css.typing} aria-label="正在生成"><i /><i /><i /></div>
+      )}
+    </>
+  )
 
   useEffect(() => {
     if (!dislikeOpen) return
@@ -775,17 +951,9 @@ function AssistantMessageView({
   return (
     <article className={css.assistantRow}>
       <Reasoning message={message} />
-      {message.content !== '' && (
-        <MarkdownText
-          text={content}
-          streaming={streaming}
-          codeLabels={{ copyLabel: '复制', copiedLabel: '已复制' }}
-        />
-      )}
-      {streaming && message.content === '' && message.reasoning === undefined && (
-        <div className={css.typing} aria-label="正在生成"><i /><i /><i /></div>
-      )}
-      {message.sources !== undefined && message.sources.length > 0 && <Sources sources={message.sources} />}
+      {message.sources !== undefined && message.sources.length > 0
+        ? <Sources sources={message.sources} streaming={streaming}>{answer}</Sources>
+        : answer}
       {message.status === 'stopped' && <div className={css.messageStatus}>已停止生成</div>}
       {message.status === 'error' && <div className={css.messageError}>{message.error ?? '生成失败'}</div>}
       {!streaming && content !== '' && (

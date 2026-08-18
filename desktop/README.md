@@ -67,6 +67,14 @@ pnpm build:win         # 在 Windows 上生成当前架构的 NSIS
 
 模型与凭据属于 Harness home。桌面端默认使用 Harness 原生的 `~/.dsh`，也支持通过 `DSH_HOME` 覆盖；启动页的“运行信息”会显示实际路径。配置与 `harness/` checkout 完全分离，后续同步上游时不会覆盖用户配置。
 
+## 本地 OpenAI API
+
+桌面端默认在 `127.0.0.1:8000` 启动一个仅限本机访问的 OpenAI 兼容服务。可从侧边栏「最近」标题旁的设置按钮或托盘菜单打开「本地 API 设置」，启停服务、修改固定端口并复制 Base URL 与安装实例专属的 Bearer Key。端口被占用时不会自动切换，避免已经保存的客户端配置失效。
+
+在 Harness 的“设置 -> Models”中手工添加自定义提供方：API 地址填写 `http://127.0.0.1:8000/v1`，API 协议优先选择 `openai-responses`（也支持 `openai-completions`），粘贴设置页中的 API Key，并选择动态模型目录里的 `deepseek-chat`。桌面端不会读取或写入 Harness 的设置、凭据或默认模型。
+
+网关复用应用内 `persist:deepseek-chat` 登录，不保存 DeepSeek 密码，也不会把 Cookie 或网页 Token 暴露给 Harness。每次请求使用独立的临时 DeepSeek 云端会话并在结束后删除；Responses 的 `store: true` 记录和异常退出后的待清理会话保存在本地 SQLite 中。工具调用通过结构化提示模拟，可靠性低于原生 Tool Calling；DeepSeek 网页私有协议、账号并发限制和服务条款仍然适用。
+
 ## 目录职责
 
 ```text

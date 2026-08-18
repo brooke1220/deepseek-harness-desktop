@@ -96,6 +96,7 @@ function adapter(
   return new DeepSeekWebAdapter(session as unknown as Session, () => ({
     authorization: 'Bearer [fixture-redacted]',
     'x-client-version': 'fixture-version',
+    'x-device-id': 'fixture-device-id',
   }), async challenge => {
     assert.deepEqual(challenge, expectedChallenge)
     return 107544
@@ -116,6 +117,56 @@ function streamResponseWithContentType(chunks: string[], contentType: string): R
   const response = streamResponse(chunks)
   return new Response(response.body, { headers: { 'content-type': contentType } })
 }
+
+test('adapter discovers only enabled DeepSeek web models and their features', async () => {
+  const session = new FakeSession()
+  session.responses.push(jsonResponse({
+    code: 0,
+    data: {
+      biz_data: {
+        settings: {
+          model_configs: {
+            value: [
+              {
+                model_type: 'default', enabled: true, input_character_limit: 400000,
+                think_feature: {}, search_feature: {},
+              },
+              { model_type: 'vision', enabled: true, max_output_tokens: 8192, think_feature: {} },
+              { model_type: 'disabled', enabled: false, think_feature: {}, search_feature: {} },
+            ],
+          },
+        },
+      },
+    },
+  }))
+
+  assert.deepEqual(await adapter(session).listEnabledModels(), [
+    {
+      modelType: 'default', inputCharacterLimit: 400000,
+      thinking: true, search: true,
+    },
+    {
+      modelType: 'vision', outputTokenLimit: 8192,
+      thinking: true, search: false,
+    },
+  ])
+  assert.match(session.calls[0]!.url, /\/client\/settings\?did=fixture-device-id&scope=model$/)
+})
+
+test('adapter reports DeepSeek model discovery business failures without parser internals', async () => {
+  const session = new FakeSession()
+  session.responses.push(jsonResponse({
+    code: 0,
+    data: { biz_code: 12_345, biz_msg: 'device id is required', biz_data: null },
+  }))
+
+  await assert.rejects(
+    adapter(session).listEnabledModels(),
+    error => error instanceof DeepSeekProtocolError
+      && /business data is unavailable \(code 12345: device id is required\)/.test(error.message)
+      && !error.message.includes('not an object'),
+  )
+})
 
 test('SSE decoder preserves frames across CRLF chunk boundaries', () => {
   const decoder = new SseDecoder()
@@ -416,6 +467,24 @@ test('adapter sends a fixed completion request and parses chunked SSE', async ()
       target_path: POW_CHALLENGE.targetPath,
     },
   )
+})
+
+test('adapter preserves a dynamically discovered raw model_type for gateway requests', async () => {
+  const session = new FakeSession()
+  session.responses.push(powChallengeResponse(), streamResponse(['data: [DONE]\n\n']))
+  const events: unknown[] = []
+  await adapter(session).completeWithModelType(
+    'session_dynamic',
+    null,
+    '[fixture prompt]',
+    { thinkingEnabled: false, searchEnabled: false },
+    'future-model-type',
+    [],
+    new AbortController().signal,
+    event => events.push(event),
+  )
+  assert.deepEqual(events, [{ type: 'done' }])
+  assert.equal(JSON.parse(String(session.calls[1]?.init.body)).model_type, 'future-model-type')
 })
 
 test('adapter parses stateful fragment patches from the modern completion stream', async () => {

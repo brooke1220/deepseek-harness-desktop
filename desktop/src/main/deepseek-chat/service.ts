@@ -38,6 +38,7 @@ import {
   DeepSeekStreamError,
   DeepSeekWebAdapter,
   type CompletionDelta,
+  type DeepSeekWebModelConfig,
   type WireMessageId,
 } from './protocol'
 import { chromiumUserAgent } from './browser-identity'
@@ -155,6 +156,7 @@ export class DeepSeekChatService {
   private loginWindow: BrowserWindow | undefined
   private validation: Promise<void> | undefined
   private uiState: DesktopChatUiState
+  private readonly authListeners = new Set<(status: AuthStatus) => void>()
 
   public constructor(private readonly options: DeepSeekChatServiceOptions) {
     this.uiState = this.loadUiState()
@@ -172,6 +174,56 @@ export class DeepSeekChatService {
 
   public getAuthStatus(): AuthStatus {
     return { ...this.authStatus }
+  }
+
+  public subscribeAuthStatus(listener: (status: AuthStatus) => void): () => void {
+    this.authListeners.add(listener)
+    return () => { this.authListeners.delete(listener) }
+  }
+
+  public async discoverGatewayModels(signal?: AbortSignal): Promise<DeepSeekWebModelConfig[]> {
+    await this.requireSignedIn()
+    return await this.runRequest(() => this.adapter.listEnabledModels(signal))
+  }
+
+  public async createGatewayConversation(signal?: AbortSignal): Promise<string> {
+    await this.requireSignedIn()
+    return (await this.runRequest(() => this.adapter.createConversation(signal))).id
+  }
+
+  public async deleteGatewayConversation(conversationId: string, signal?: AbortSignal): Promise<void> {
+    await this.requireSignedIn()
+    await this.runRequest(() => this.adapter.deleteConversation(conversationId, signal))
+  }
+
+  public async uploadGatewayAttachment(
+    request: UploadAttachmentRequest,
+    signal: AbortSignal,
+  ): Promise<UploadedAttachment> {
+    await this.requireSignedIn()
+    return await this.runRequest(() => this.adapter.uploadAttachment(request, signal))
+  }
+
+  public async completeGatewayConversation(
+    conversationId: string,
+    prompt: string,
+    options: ChatOptions,
+    modelType: string,
+    refFileIds: readonly string[],
+    signal: AbortSignal,
+    onDelta: (event: CompletionDelta) => void,
+  ): Promise<void> {
+    await this.requireSignedIn()
+    await this.runRequest(() => this.adapter.completeWithModelType(
+      conversationId,
+      null,
+      prompt,
+      options,
+      modelType,
+      refFileIds,
+      signal,
+      onDelta,
+    ))
   }
 
   public async openLogin(): Promise<void> {
@@ -750,6 +802,7 @@ export class DeepSeekChatService {
   private updateAuthStatus(status: AuthStatus): void {
     if (JSON.stringify(status) === JSON.stringify(this.authStatus)) return
     this.authStatus = status
+    for (const listener of this.authListeners) listener({ ...status })
     this.options.publish({ type: 'auth-changed', status: { ...status } })
   }
 

@@ -18,6 +18,8 @@ import type {
   UploadedAttachment,
 } from '../shared/deepseek-chat'
 import { DEEPSEEK_CHAT_IPC } from '../shared/deepseek-chat'
+import type { OpenAIGatewayBridge, OpenAIGatewayStatus } from '../shared/openai-gateway'
+import { OPENAI_GATEWAY_IPC } from '../shared/openai-gateway'
 
 interface HarnessStatus {
   state: 'starting' | 'ready' | 'stopped' | 'error'
@@ -88,6 +90,27 @@ const chat: DeepSeekChatBridge = {
   },
 }
 
+const gateway: OpenAIGatewayBridge = {
+  getStatus: (): Promise<OpenAIGatewayStatus> => ipcRenderer.invoke(OPENAI_GATEWAY_IPC.getStatus),
+  setEnabled: (enabled: boolean): Promise<OpenAIGatewayStatus> => (
+    ipcRenderer.invoke(OPENAI_GATEWAY_IPC.setEnabled, enabled)
+  ),
+  setPort: (port: number): Promise<OpenAIGatewayStatus> => (
+    ipcRenderer.invoke(OPENAI_GATEWAY_IPC.setPort, port)
+  ),
+  regenerateKey: (): Promise<OpenAIGatewayStatus> => (
+    ipcRenderer.invoke(OPENAI_GATEWAY_IPC.regenerateKey)
+  ),
+  copyBaseUrl: (): Promise<void> => ipcRenderer.invoke(OPENAI_GATEWAY_IPC.copyBaseUrl),
+  copyApiKey: (): Promise<void> => ipcRenderer.invoke(OPENAI_GATEWAY_IPC.copyApiKey),
+  openSettings: (): Promise<void> => ipcRenderer.invoke(OPENAI_GATEWAY_IPC.openSettings),
+  onStatus: (listener: (status: OpenAIGatewayStatus) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, status: OpenAIGatewayStatus): void => listener(status)
+    ipcRenderer.on(OPENAI_GATEWAY_IPC.event, handler)
+    return () => ipcRenderer.removeListener(OPENAI_GATEWAY_IPC.event, handler)
+  },
+}
+
 contextBridge.exposeInMainWorld('desktop', {
   getHarnessStatus: (): Promise<HarnessStatus | undefined> => ipcRenderer.invoke('harness:status'),
   onHarnessStatus: (listener: (status: HarnessStatus) => void): (() => void) => {
@@ -96,4 +119,5 @@ contextBridge.exposeInMainWorld('desktop', {
     return () => ipcRenderer.removeListener('harness:status', handler)
   },
   chat,
+  gateway,
 })
