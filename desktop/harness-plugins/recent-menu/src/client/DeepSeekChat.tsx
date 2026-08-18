@@ -733,8 +733,17 @@ function AssistantMessageView({
   const [feedbackReason, setFeedbackReason] = useState<FeedbackReasonId | undefined>()
   const [feedbackDescription, setFeedbackDescription] = useState('')
   const [feedbackError, setFeedbackError] = useState<string | undefined>()
+  const feedbackTextarea = useRef<HTMLTextAreaElement>(null)
   const streaming = message.status === 'streaming'
   const content = stripDeepSeekCitationMarkers(message.content)
+
+  useEffect(() => {
+    if (!dislikeOpen) return
+    const frame = requestAnimationFrame(() => {
+      feedbackTextarea.current?.focus({ preventScroll: true })
+    })
+    return () => { cancelAnimationFrame(frame) }
+  }, [dislikeOpen])
 
   const submitFeedback = async (
     feedbackType: 'GOOD' | 'BAD' | null,
@@ -833,6 +842,7 @@ function AssistantMessageView({
         open={dislikeOpen}
         title="反馈"
         closeLabel="关闭"
+        contentClassName={css.feedbackContent!}
         onClose={() => {
           if (!feedbackPending) {
             setDislikeOpen(false)
@@ -891,13 +901,13 @@ function AssistantMessageView({
           ))}
         </div>
         <textarea
+          ref={feedbackTextarea}
           className={css.feedbackDescription}
           value={feedbackDescription}
           maxLength={2000}
           rows={4}
           aria-label="问题描述"
           placeholder="我们想知道你对此回答不满意的原因，你认为更好的回答是什么？"
-          autoFocus
           disabled={feedbackPending}
           onChange={event => {
             setFeedbackDescription(event.target.value)

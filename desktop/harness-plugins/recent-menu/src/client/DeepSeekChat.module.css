@@ -297,6 +297,8 @@
 .messageActionButton[aria-disabled='true'] { cursor: default; opacity: 0.45; }
 .messageActionButton:focus-visible { outline: 2px solid var(--dsw-alias-button-info-fill, #4176e6); outline-offset: 1px; }
 
+.feedbackContent > :last-child { margin-top: 6px; }
+
 .feedbackReasons {
   display: flex;
   flex-wrap: wrap;
