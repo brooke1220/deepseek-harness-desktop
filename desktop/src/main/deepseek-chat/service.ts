@@ -42,9 +42,16 @@ import {
   type WireMessageId,
 } from './protocol'
 import { chromiumUserAgent } from './browser-identity'
+import {
+  AccountConcurrencyLimiter,
+  AccountConcurrencyQueueFullError,
+  DEEPSEEK_ACCOUNT_CONCURRENCY_LIMIT,
+} from './concurrency'
 import { DeepSeekPowSolver } from './pow'
 
 const CHAT_PARTITION = 'persist:deepseek-chat'
+// The Electron partition currently owns one signed-in account; keep the key explicit for future multi-account maps.
+const CURRENT_ACCOUNT_KEY = 'deepseek-current-account'
 const AUTH_HEADER_NAMES = new Set([
   'authorization',
   'x-app-version',
@@ -145,6 +152,7 @@ export class DeepSeekChatService {
     () => ({ ...this.authHeaders }),
     (challenge, signal) => this.powSolver.solve(challenge, signal),
   )
+  private readonly accountConcurrency = new AccountConcurrencyLimiter(DEEPSEEK_ACCOUNT_CONCURRENCY_LIMIT)
   private readonly activeByRequest = new Map<string, ActiveGeneration>()
   private readonly activeByConversation = new Map<string, string>()
   private readonly retries = new Map<string, RetryRecord>()
@@ -183,17 +191,17 @@ export class DeepSeekChatService {
 
   public async discoverGatewayModels(signal?: AbortSignal): Promise<DeepSeekWebModelConfig[]> {
     await this.requireSignedIn()
-    return await this.runRequest(() => this.adapter.listEnabledModels(signal))
+    return await this.runRequest(() => this.adapter.listEnabledModels(signal), signal)
   }
 
   public async createGatewayConversation(signal?: AbortSignal): Promise<string> {
     await this.requireSignedIn()
-    return (await this.runRequest(() => this.adapter.createConversation(signal))).id
+    return (await this.runRequest(() => this.adapter.createConversation(signal), signal)).id
   }
 
   public async deleteGatewayConversation(conversationId: string, signal?: AbortSignal): Promise<void> {
     await this.requireSignedIn()
-    await this.runRequest(() => this.adapter.deleteConversation(conversationId, signal))
+    await this.runRequest(() => this.adapter.deleteConversation(conversationId, signal), signal)
   }
 
   public async uploadGatewayAttachment(
@@ -201,7 +209,7 @@ export class DeepSeekChatService {
     signal: AbortSignal,
   ): Promise<UploadedAttachment> {
     await this.requireSignedIn()
-    return await this.runRequest(() => this.adapter.uploadAttachment(request, signal))
+    return await this.runRequest(() => this.adapter.uploadAttachment(request, signal), signal)
   }
 
   public async completeGatewayConversation(
@@ -223,7 +231,7 @@ export class DeepSeekChatService {
       refFileIds,
       signal,
       onDelta,
-    ))
+    ), signal)
   }
 
   public async openLogin(): Promise<void> {
@@ -252,6 +260,7 @@ export class DeepSeekChatService {
     this.authHeaders = {}
     this.authRevision += 1
     this.updateAuthStatus({ state: 'signed-out' })
+    this.accountConcurrency.cancelAll(new DOMException('DeepSeek logout cancelled queued requests', 'AbortError'))
     const uploads = [...this.attachmentUploads.values()]
     for (const upload of uploads) upload.controller.abort()
     await Promise.all(uploads.map(upload => upload.finished))
@@ -308,7 +317,7 @@ export class DeepSeekChatService {
     try {
       await this.requireSignedIn()
       controller.signal.throwIfAborted()
-      return await this.runRequest(() => this.adapter.uploadAttachment(request, controller.signal))
+      return await this.runRequest(() => this.adapter.uploadAttachment(request, controller.signal), controller.signal)
     } finally {
       if (this.attachmentUploads.get(request.uploadId) === upload) {
         this.attachmentUploads.delete(request.uploadId)
@@ -512,6 +521,7 @@ export class DeepSeekChatService {
   public dispose(): void {
     for (const generation of this.activeByRequest.values()) generation.controller.abort()
     for (const upload of this.attachmentUploads.values()) upload.controller.abort()
+    this.accountConcurrency.stop()
     this.loginWindow?.destroy()
     this.loginWindow = undefined
   }
@@ -621,7 +631,7 @@ export class DeepSeekChatService {
     const revision = this.authRevision
     const validation = (async () => {
       try {
-        await this.adapter.validateAuth()
+        await this.withAccountPermit(() => this.adapter.validateAuth())
         if (revision !== this.authRevision) return
         this.updateAuthStatus({ state: 'signed-in' })
         const loginWindow = this.loginWindow
@@ -657,12 +667,21 @@ export class DeepSeekChatService {
     if (this.authStatus.state !== 'signed-in') throw new DeepSeekAuthError('请先登录 DeepSeek')
   }
 
-  private async runRequest<T>(request: () => Promise<T>): Promise<T> {
+  private async runRequest<T>(request: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     try {
-      return await request()
+      return await this.withAccountPermit(request, signal)
     } catch (error) {
       if (error instanceof DeepSeekAuthError) this.updateAuthStatus({ state: 'signed-out' })
       throw error
+    }
+  }
+
+  private async withAccountPermit<T>(request: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    const lease = await this.accountConcurrency.acquire(CURRENT_ACCOUNT_KEY, signal)
+    try {
+      return await request()
+    } finally {
+      lease.release()
     }
   }
 
@@ -720,7 +739,7 @@ export class DeepSeekChatService {
 
     try {
       if (retry.kind === 'completion') {
-        await this.adapter.complete(
+        await this.runRequest(() => this.adapter.complete(
           retry.conversationId,
           retry.parentMessageId,
           retry.prompt,
@@ -729,9 +748,9 @@ export class DeepSeekChatService {
           retry.refFileIds,
           signal,
           onDelta,
-        )
+        ), signal)
       } else if (retry.kind === 'edit') {
-        await this.adapter.editMessage(
+        await this.runRequest(() => this.adapter.editMessage(
           retry.conversationId,
           retry.messageId,
           retry.prompt,
@@ -739,15 +758,15 @@ export class DeepSeekChatService {
           retry.refFileIds,
           signal,
           onDelta,
-        )
+        ), signal)
       } else {
-        await this.adapter.regenerateMessage(
+        await this.runRequest(() => this.adapter.regenerateMessage(
           retry.conversationId,
           retry.messageId,
           retry.options,
           signal,
           onDelta,
-        )
+        ), signal)
       }
       if (!done) throw new DeepSeekStreamError('DeepSeek 回复流缺少结束标记，请重试')
       this.options.publish({ type: 'conversations-changed' })
@@ -779,6 +798,9 @@ export class DeepSeekChatService {
     }
     if (error instanceof DeepSeekRateLimitError) {
       return { code: 'rate-limit', message: error.message, retryable: true }
+    }
+    if (error instanceof AccountConcurrencyQueueFullError) {
+      return { code: 'rate-limit', message: '当前账号请求过多，请稍后重试', retryable: true }
     }
     if (error instanceof DeepSeekProtocolError) {
       return { code: 'incompatible', message: error.message, retryable: false }

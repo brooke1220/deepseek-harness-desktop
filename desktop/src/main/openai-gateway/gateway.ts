@@ -11,6 +11,7 @@ import { isIP } from 'node:net'
 import type { Socket } from 'node:net'
 import type { ConversationMode, UploadAttachmentRequest } from '../../shared/deepseek-chat'
 import type { OpenAIGatewayStatus } from '../../shared/openai-gateway'
+import { AccountConcurrencyQueueFullError } from '../deepseek-chat/concurrency'
 import {
   DeepSeekAuthError,
   DeepSeekProtocolError,
@@ -144,7 +145,9 @@ function openAIError(error: unknown): GatewayErrorShape {
       } },
     }
   }
-  if (error instanceof GatewayQueueFullError || error instanceof DeepSeekRateLimitError) {
+  if (error instanceof GatewayQueueFullError
+    || error instanceof AccountConcurrencyQueueFullError
+    || error instanceof DeepSeekRateLimitError) {
     return {
       status: 429,
       body: { error: {
