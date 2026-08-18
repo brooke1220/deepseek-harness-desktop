@@ -297,6 +297,52 @@
 .messageActionButton[aria-disabled='true'] { cursor: default; opacity: 0.45; }
 .messageActionButton:focus-visible { outline: 2px solid var(--dsw-alias-button-info-fill, #4176e6); outline-offset: 1px; }
 
+.feedbackReasons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.feedbackReason {
+  min-height: 30px;
+  padding: 4px 12px;
+  border: 1px solid var(--dsw-alias-border-l2, #dfe1e5);
+  border-radius: 15px;
+  background: var(--dsw-specific-input-major, #fff);
+  color: var(--dsw-alias-label-primary, #292c33);
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.feedbackReason:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover-solid, #f1f3f5); }
+.feedbackReason[aria-pressed='true'] { border-color: var(--dsw-alias-state-business-primary, #4176e6); background: var(--dsw-alias-state-business-tertiary, #e4edfd); color: var(--dsw-alias-state-business-primary, #4176e6); }
+.feedbackReason:disabled { cursor: default; opacity: 0.6; }
+.feedbackReason:focus-visible { outline: 2px solid var(--dsw-alias-button-info-fill, #4176e6); outline-offset: 1px; }
+
+.feedbackDescription {
+  width: 100%;
+  min-height: 104px;
+  padding: 10px 12px;
+  box-sizing: border-box;
+  resize: vertical;
+  border: 1px solid var(--dsw-alias-border-l2, #dfe1e5);
+  border-radius: 6px;
+  outline: none;
+  background: var(--dsw-specific-input-major, #fff);
+  color: var(--dsw-alias-label-primary, #292c33);
+  font: inherit;
+  font-size: 14px;
+  line-height: 21px;
+}
+
+.feedbackDescription:focus { border-color: var(--dsw-alias-state-business-primary, #4176e6); }
+.feedbackDescription::placeholder { color: var(--dsw-alias-label-caption, #92979f); }
+.feedbackDescription:disabled { opacity: 0.6; }
+.feedbackError { margin-top: 8px; color: var(--dsw-alias-state-error-primary, #d73535); font-size: 12px; line-height: 18px; }
+
 .userEditor {
   width: min(100%, 752px);
   align-self: center;
@@ -546,6 +592,11 @@ a.source:hover > span { color: var(--dsw-alias-state-business-primary, #4176e6);
   justify-content: center;
   overflow: auto;
   background: var(--dsw-specific-selector, #f5f6f7);
+}
+
+.attachmentPreviewBody[data-kind='text'] {
+  align-items: flex-start;
+  justify-content: flex-start;
 }
 
 .attachmentPreviewBody > img, .attachmentPreviewBody > video { display: block; max-width: 100%; max-height: 100%; object-fit: contain; }

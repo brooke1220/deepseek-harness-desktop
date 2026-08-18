@@ -11,6 +11,7 @@ import {
   type ConversationSummary,
   type DeepSeekChatBridge,
   type DesktopChatEvent,
+  type MessageFeedback,
   type SendMessageReceipt,
   type UploadedAttachment,
 } from '../../../../src/shared/deepseek-chat'
@@ -51,6 +52,11 @@ export interface DraftAttachment extends ChatAttachment {
 interface FailedRequest {
   requestId: string
   messageId: string
+}
+
+interface LoadedAttachmentPreview {
+  url: string
+  mimeType: string
 }
 
 const EMPTY_SNAPSHOT: ChatControllerSnapshot = {
@@ -104,6 +110,23 @@ function updateMessage(
   }
 }
 
+function updateMessageFeedback(
+  detail: ConversationDetail,
+  messageId: string,
+  feedbackType: MessageFeedback | null,
+): ConversationDetail {
+  const update = (messages: ChatMessage[]): ChatMessage[] => messages.map(message => {
+    if (message.id !== messageId) return message
+    const { feedback: _feedback, ...withoutFeedback } = message
+    return feedbackType === null ? withoutFeedback : { ...withoutFeedback, feedback: feedbackType }
+  })
+  return {
+    ...detail,
+    messages: update(detail.messages),
+    ...(detail.messageTree === undefined ? {} : { messageTree: update(detail.messageTree) }),
+  }
+}
+
 export class DesktopChatController {
   private snapshot: ChatControllerSnapshot = EMPTY_SNAPSHOT
   private readonly listeners = new Set<() => void>()
@@ -112,7 +135,7 @@ export class DesktopChatController {
   private readonly draftAttachments = new Map<string, DraftAttachment[]>()
   private readonly attachmentFiles = new Map<string, File>()
   private readonly retainedAttachmentPreviewUrls = new Set<string>()
-  private readonly attachmentPreviewLoads = new Map<string, Promise<string | undefined>>()
+  private readonly attachmentPreviewLoads = new Map<string, Promise<LoadedAttachmentPreview | undefined>>()
   private readonly requests = new Map<string, {
     requestId: string
     messageId: string
@@ -123,6 +146,7 @@ export class DesktopChatController {
   private readonly earlyStreamEvents = new Map<string, ChatStreamEvent[]>()
   private readonly recoveredGenerations = new Map<string, ActiveChatGeneration>()
   private readonly pendingSends = new Set<string>()
+  private readonly pendingFeedback = new Set<string>()
   private readonly branchSelections = new Map<string, Map<string | null, string>>()
   private readonly branchRefreshRequests = new Set<string>()
   private uploadQueue: Promise<void> = Promise.resolve()
@@ -668,6 +692,66 @@ export class DesktopChatController {
     }
   }
 
+  public async setMessageFeedback(
+    messageId: string,
+    feedbackType: MessageFeedback | null,
+    feedbackTag?: string,
+    description?: string,
+  ): Promise<void> {
+    const conversationId = this.snapshot.activeConversationId
+    if (conversationId === undefined || this.snapshot.auth.state !== 'signed-in') return
+    const source = this.details.get(conversationId)
+    const assistantIndex = source?.messages.findIndex(message => message.id === messageId) ?? -1
+    const assistant = source?.messages[assistantIndex]
+    if (source === undefined || assistant?.role !== 'assistant') return
+    const pendingKey = `${conversationId}\u0000${messageId}`
+    if (this.pendingFeedback.has(pendingKey)) return
+
+    const accountRevision = this.accountRevision
+    this.pendingFeedback.add(pendingKey)
+    this.patch({ conversationError: undefined })
+    try {
+      const setMessageFeedback = this.bridge.setMessageFeedback
+      if (typeof setMessageFeedback !== 'function') {
+        throw new Error('应用组件已更新，请完全退出并重新打开 DeepSeek Harness 后重试')
+      }
+      const remote = await this.bridge.getConversation(conversationId)
+      if (accountRevision !== this.accountRevision) return
+      const remoteMessages = remote.messageTree ?? remote.messages
+      const sameId = remoteMessages.find(message => (
+        message.id === assistant.id && message.role === 'assistant'
+      ))
+      const indexed = remote.messages[assistantIndex]
+      const sameIndex = indexed?.role === 'assistant' && indexed.content === assistant.content
+        ? indexed
+        : undefined
+      const sameContent = remoteMessages.findLast(message => (
+        message.role === 'assistant' && message.content === assistant.content
+      ))
+      const remoteMessage = sameId ?? sameIndex ?? sameContent
+      if (remoteMessage === undefined) throw new Error('找不到要反馈的消息，请刷新对话后重试')
+      await setMessageFeedback({
+        conversationId,
+        messageId: remoteMessage.id,
+        feedbackType,
+        ...(feedbackType === 'BAD' && feedbackTag !== undefined ? { feedbackTag } : {}),
+        ...(feedbackType === 'BAD' && description !== undefined ? { description } : {}),
+      })
+      if (accountRevision !== this.accountRevision) return
+      const latest = this.details.get(conversationId)
+      if (latest === undefined) return
+      this.details.set(conversationId, updateMessageFeedback(latest, messageId, feedbackType))
+      this.syncActiveDetail(conversationId)
+    } catch (error) {
+      if (accountRevision === this.accountRevision && this.snapshot.activeConversationId === conversationId) {
+        this.patch({ conversationError: errorMessage(error) })
+      }
+      throw error
+    } finally {
+      this.pendingFeedback.delete(pendingKey)
+    }
+  }
+
   public async stop(): Promise<void> {
     const requestId = this.snapshot.activeRequestId
     if (requestId === undefined) return
@@ -855,13 +939,13 @@ export class DesktopChatController {
     const fileIds = new Set(messages.flatMap(message => (
       message.attachments ?? []
     )).flatMap(attachment => (
-      attachment.kind !== 'image' || attachment.fileId === undefined
+      attachment.fileId === undefined
         ? []
         : [attachment.fileId]
     )))
     for (const fileId of fileIds) {
-      void this.loadAttachmentPreview(fileId).then(previewUrl => {
-        if (previewUrl === undefined) return
+      void this.loadAttachmentPreview(fileId).then(preview => {
+        if (preview === undefined) return
         const current = this.details.get(conversationId)
         if (current === undefined) return
         const updateMessages = (items: ChatMessage[]): ChatMessage[] => items.map(message => {
@@ -869,7 +953,12 @@ export class DesktopChatController {
           return {
             ...message,
             attachments: message.attachments.map(attachment => attachment.fileId === fileId
-              ? { ...attachment, kind: 'image', previewUrl }
+              ? {
+                  ...attachment,
+                  mimeType: preview.mimeType,
+                  kind: preview.mimeType.startsWith('image/') ? 'image' : attachment.kind,
+                  previewUrl: preview.url,
+                }
               : attachment),
           }
         })
@@ -884,7 +973,7 @@ export class DesktopChatController {
     }
   }
 
-  private loadAttachmentPreview(fileId: string): Promise<string | undefined> {
+  private loadAttachmentPreview(fileId: string): Promise<LoadedAttachmentPreview | undefined> {
     const existing = this.attachmentPreviewLoads.get(fileId)
     if (existing !== undefined) return existing
     const getAttachmentPreview = this.bridge.getAttachmentPreview
@@ -893,9 +982,9 @@ export class DesktopChatController {
     const load = getAttachmentPreview(fileId)
       .then(preview => {
         if (this.disposed || accountRevision !== this.accountRevision) return undefined
-        const previewUrl = URL.createObjectURL(new Blob([preview.bytes], { type: preview.mimeType }))
-        this.retainedAttachmentPreviewUrls.add(previewUrl)
-        return previewUrl
+        const url = URL.createObjectURL(new Blob([preview.bytes], { type: preview.mimeType }))
+        this.retainedAttachmentPreviewUrls.add(url)
+        return { url, mimeType: preview.mimeType }
       })
       .catch(() => {
         this.attachmentPreviewLoads.delete(fileId)
@@ -1473,6 +1562,7 @@ export class DesktopChatController {
     this.failed.clear()
     this.recoveredGenerations.clear()
     this.pendingSends.clear()
+    this.pendingFeedback.clear()
     this.pendingContent.clear()
     this.earlyStreamEvents.clear()
     if (this.frameRequest !== 0) cancelAnimationFrame(this.frameRequest)

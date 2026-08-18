@@ -23,6 +23,7 @@ import type {
   RegenerateMessageRequest,
   SendMessageReceipt,
   SendMessageRequest,
+  SetMessageFeedbackRequest,
   UploadAttachmentRequest,
   UploadedAttachment,
 } from '../../shared/deepseek-chat'
@@ -227,6 +228,17 @@ export class DeepSeekChatService {
     const created = await this.runRequest(() => this.adapter.createConversation())
     this.options.publish({ type: 'conversations-changed' })
     return created
+  }
+
+  public async setMessageFeedback(request: SetMessageFeedbackRequest): Promise<void> {
+    await this.requireSignedIn()
+    await this.runRequest(() => this.adapter.setMessageFeedback(
+      request.conversationId,
+      wireMessageId(request.messageId),
+      request.feedbackType,
+      request.feedbackTag,
+      request.description,
+    ))
   }
 
   public async getAttachmentPreview(fileId: string): Promise<AttachmentPreviewData> {
@@ -757,6 +769,7 @@ export type DeepSeekChatServiceApi = Pick<DeepSeekChatService,
   | 'listConversations'
   | 'getConversation'
   | 'createConversation'
+  | 'setMessageFeedback'
   | 'getAttachmentPreview'
   | 'uploadAttachment'
   | 'cancelAttachmentUpload'

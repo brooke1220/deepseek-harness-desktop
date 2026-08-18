@@ -72,6 +72,15 @@ const CONVERSATION_MODES = [
   { id: 'vision', label: '识图模式', available: true },
 ] as const satisfies readonly ConversationModeDefinition[]
 
+const FEEDBACK_REASONS = [
+  { id: 'unsafe', label: '有害/不安全', tag: 'harmful' },
+  { id: 'false-information', label: '虚假信息', tag: 'fake' },
+  { id: 'not-helpful', label: '没有帮助', tag: 'nonsense' },
+  { id: 'other', label: '其他', tag: 'other' },
+] as const
+
+type FeedbackReasonId = typeof FEEDBACK_REASONS[number]['id']
+
 const USER_EDITOR_LINE_HEIGHT = 24
 const USER_EDITOR_MAX_LINES = 8
 const USER_EDITOR_MAX_HEIGHT = USER_EDITOR_LINE_HEIGHT * USER_EDITOR_MAX_LINES
@@ -719,9 +728,41 @@ function AssistantMessageView({
   actionsDisabled: boolean
 }) {
   const { copied, copy } = useCopyAction()
-  const [rating, setRating] = useState<'like' | 'dislike' | undefined>()
+  const [feedbackPending, setFeedbackPending] = useState(false)
+  const [dislikeOpen, setDislikeOpen] = useState(false)
+  const [feedbackReason, setFeedbackReason] = useState<FeedbackReasonId | undefined>()
+  const [feedbackDescription, setFeedbackDescription] = useState('')
+  const [feedbackError, setFeedbackError] = useState<string | undefined>()
   const streaming = message.status === 'streaming'
   const content = stripDeepSeekCitationMarkers(message.content)
+
+  const submitFeedback = async (
+    feedbackType: 'GOOD' | 'BAD' | null,
+    feedbackTag?: string,
+    description?: string,
+  ): Promise<void> => {
+    if (feedbackPending) return
+    setFeedbackPending(true)
+    setFeedbackError(undefined)
+    try {
+      await controller.setMessageFeedback(
+        message.id,
+        feedbackType,
+        feedbackType === 'BAD' ? feedbackTag : undefined,
+        feedbackType === 'BAD' ? description : undefined,
+      )
+      if (feedbackType === 'BAD') {
+        setDislikeOpen(false)
+        setFeedbackReason(undefined)
+        setFeedbackDescription('')
+      }
+    } catch (error) {
+      setFeedbackError(errorMessage(error))
+    } finally {
+      setFeedbackPending(false)
+    }
+  }
+
   return (
     <article className={css.assistantRow}>
       <Reasoning message={message} />
@@ -756,25 +797,117 @@ function AssistantMessageView({
             <IconRefreshOutline16 size={16} />
           </ActionButton>
           <ActionButton
-            label={rating === 'like' ? '取消喜欢' : '喜欢'}
-            pressed={rating === 'like'}
-            disabled={actionsDisabled}
-            onClick={() => { setRating(current => current === 'like' ? undefined : 'like') }}
+            label={message.feedback === 'GOOD' ? '取消喜欢' : '喜欢'}
+            pressed={message.feedback === 'GOOD'}
+            disabled={actionsDisabled || feedbackPending}
+            onClick={() => {
+              void submitFeedback(message.feedback === 'GOOD' ? null : 'GOOD')
+            }}
           >
-            {rating === 'like' ? <IconLikeFill16 size={16} /> : <IconLikeOutline16 size={16} />}
+            {message.feedback === 'GOOD'
+              ? <IconLikeFill16 size={16} />
+              : <IconLikeOutline16 size={16} />}
           </ActionButton>
           <ActionButton
-            label={rating === 'dislike' ? '取消不喜欢' : '不喜欢'}
-            pressed={rating === 'dislike'}
-            disabled={actionsDisabled}
-            onClick={() => { setRating(current => current === 'dislike' ? undefined : 'dislike') }}
+            label={message.feedback === 'BAD' ? '取消不喜欢' : '不喜欢'}
+            pressed={message.feedback === 'BAD'}
+            disabled={actionsDisabled || feedbackPending}
+            onClick={() => {
+              if (message.feedback === 'BAD') {
+                void submitFeedback(null)
+              } else {
+                setFeedbackReason(undefined)
+                setFeedbackDescription('')
+                setFeedbackError(undefined)
+                setDislikeOpen(true)
+              }
+            }}
           >
-            {rating === 'dislike'
+            {message.feedback === 'BAD'
               ? <IconDislikeFill16 size={16} />
               : <IconDislikeOutline16 size={16} />}
           </ActionButton>
         </div>
       )}
+      <Modal
+        open={dislikeOpen}
+        title="反馈"
+        closeLabel="关闭"
+        onClose={() => {
+          if (!feedbackPending) {
+            setDislikeOpen(false)
+            setFeedbackReason(undefined)
+            setFeedbackDescription('')
+            setFeedbackError(undefined)
+          }
+        }}
+        footer={(
+          <>
+            <Button
+              variant="outline"
+              disabled={feedbackPending}
+              onClick={() => {
+                setDislikeOpen(false)
+                setFeedbackReason(undefined)
+                setFeedbackDescription('')
+                setFeedbackError(undefined)
+              }}
+            >
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              disabled={feedbackPending}
+              onClick={() => {
+                const reason = FEEDBACK_REASONS.find(item => item.id === feedbackReason)
+                const detail = feedbackDescription.trim()
+                void submitFeedback(
+                  'BAD',
+                  reason?.tag,
+                  detail || undefined,
+                )
+              }}
+            >
+              提交
+            </Button>
+          </>
+        )}
+      >
+        <div className={css.feedbackReasons} aria-label="反馈原因">
+          {FEEDBACK_REASONS.map(reason => (
+            <button
+              key={reason.id}
+              type="button"
+              className={css.feedbackReason}
+              aria-pressed={feedbackReason === reason.id}
+              disabled={feedbackPending}
+              onClick={() => {
+                setFeedbackReason(current => current === reason.id ? undefined : reason.id)
+                setFeedbackError(undefined)
+              }}
+            >
+              {reason.label}
+            </button>
+          ))}
+        </div>
+        <textarea
+          className={css.feedbackDescription}
+          value={feedbackDescription}
+          maxLength={2000}
+          rows={4}
+          aria-label="问题描述"
+          placeholder="我们想知道你对此回答不满意的原因，你认为更好的回答是什么？"
+          autoFocus
+          disabled={feedbackPending}
+          onChange={event => {
+            setFeedbackDescription(event.target.value)
+            setFeedbackError(undefined)
+          }}
+        />
+        {feedbackError !== undefined && (
+          <div className={css.feedbackError} role="alert">{feedbackError}</div>
+        )}
+      </Modal>
     </article>
   )
 }

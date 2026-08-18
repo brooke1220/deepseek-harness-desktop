@@ -13,6 +13,7 @@ import type {
   RegenerateMessageRequest,
   SendMessageReceipt,
   SendMessageRequest,
+  SetMessageFeedbackRequest,
   UploadAttachmentRequest,
   UploadedAttachment,
 } from '../src/shared/deepseek-chat'
@@ -60,6 +61,7 @@ interface BridgeHarness {
   emit: (event: DesktopChatEvent) => void
   calls: {
     edit: EditMessageRequest[]
+    feedback: SetMessageFeedbackRequest[]
     regenerate: RegenerateMessageRequest[]
     send: SendMessageRequest[]
     retry: string[]
@@ -77,6 +79,7 @@ interface BridgeHarness {
   setDetail: (detail: ConversationDetail) => void
   setDelete: (handler: (conversationId: string) => Promise<void>) => void
   setEdit: (handler: (request: EditMessageRequest) => Promise<SendMessageReceipt>) => void
+  setFeedback: (handler: (request: SetMessageFeedbackRequest) => Promise<void>) => void
   setInitialUiState: (state: DesktopChatUiState) => void
   setRename: (handler: (conversationId: string, title: string) => Promise<void>) => void
   setRuntime: (runtime: DesktopChatRuntimeState) => void
@@ -113,6 +116,7 @@ function createBridgeHarness(): BridgeHarness {
     userMessageId: 'user_edit',
     assistantMessageId: 'assistant_edit',
   })
+  let feedback = async (): Promise<void> => {}
   const regenerate = async (): Promise<SendMessageReceipt> => ({
     requestId: 'request_regenerate',
     conversationId: 'session_1',
@@ -138,6 +142,7 @@ function createBridgeHarness(): BridgeHarness {
   })
   const calls = {
     edit: [] as EditMessageRequest[],
+    feedback: [] as SetMessageFeedbackRequest[],
     regenerate: [] as RegenerateMessageRequest[],
     send: [] as SendMessageRequest[],
     retry: [] as string[],
@@ -158,6 +163,10 @@ function createBridgeHarness(): BridgeHarness {
       return detail
     },
     createConversation: async () => ({ id: 'unused', title: 'unused', updatedAt: 0 }),
+    setMessageFeedback: async request => {
+      calls.feedback.push(request)
+      await feedback(request)
+    },
     getAttachmentPreview: async fileId => {
       calls.previews.push(fileId)
       return await preview(fileId)
@@ -210,6 +219,7 @@ function createBridgeHarness(): BridgeHarness {
     setDetail: value => { detail = value },
     setDelete: handler => { remove = handler },
     setEdit: handler => { edit = handler },
+    setFeedback: handler => { feedback = handler },
     setInitialUiState: value => { uiState = value },
     setRename: handler => { rename = handler },
     setRuntime: value => { runtime = value },
@@ -326,23 +336,42 @@ test('controller keeps quick-mode extraction failures visible on edit and draft 
   controller.dispose()
 })
 
-test('controller hydrates historical image attachments into local preview URLs', async () => {
+test('controller hydrates historical attachments into local preview URLs', async () => {
   const harness = createBridgeHarness()
+  harness.setPreview(async fileId => fileId === 'file_image'
+    ? {
+        bytes: new Uint8Array([137, 80, 78, 71]).buffer,
+        mimeType: 'image/png',
+      }
+    : {
+        bytes: new TextEncoder().encode('export const fixture = true').buffer,
+        mimeType: 'text/javascript',
+      })
   harness.setDetail({
     id: 'session_1',
-    title: 'Fixture historical image',
+    title: 'Fixture historical attachments',
     messages: [{
       id: '1',
       role: 'user',
-      content: 'Historical image',
-      attachments: [{
-        id: 'file_image',
-        fileId: 'file_image',
-        name: 'image.png',
-        mimeType: 'image/png',
-        size: 4,
-        kind: 'image',
-      }],
+      content: 'Historical attachments',
+      attachments: [
+        {
+          id: 'file_image',
+          fileId: 'file_image',
+          name: 'image.png',
+          mimeType: 'image/png',
+          size: 4,
+          kind: 'image',
+        },
+        {
+          id: 'file_script',
+          fileId: 'file_script',
+          name: 'fixture.js',
+          mimeType: 'application/octet-stream',
+          size: 27,
+          kind: 'file',
+        },
+      ],
       status: 'complete',
     }],
   })
@@ -352,11 +381,12 @@ test('controller hydrates historical image attachments into local preview URLs',
   controller.activate('session_1')
   await settle()
 
-  assert.deepEqual(harness.calls.previews, ['file_image'])
-  assert.match(
-    controller.getSnapshot().conversation?.messages[0]?.attachments?.[0]?.previewUrl ?? '',
-    /^blob:/,
-  )
+  assert.deepEqual(harness.calls.previews, ['file_image', 'file_script'])
+  const attachments = controller.getSnapshot().conversation?.messages[0]?.attachments ?? []
+  assert.match(attachments[0]?.previewUrl ?? '', /^blob:/)
+  assert.match(attachments[1]?.previewUrl ?? '', /^blob:/)
+  assert.equal(attachments[1]?.mimeType, 'text/javascript')
+  assert.equal(attachments[1]?.kind, 'file')
   controller.dispose()
 })
 
@@ -401,6 +431,88 @@ test('controller regenerates an assistant turn through the official endpoint and
     { id: '1', role: 'user', content: 'Question', status: 'complete' },
     { id: 'assistant_regenerate', role: 'assistant', content: '', status: 'streaming' },
   ])
+  controller.dispose()
+})
+
+test('controller resolves remote message ids and keeps feedback mutually exclusive', async () => {
+  const harness = createBridgeHarness()
+  const localTree = [
+    { id: 'user_local', parentId: null, role: 'user' as const, content: 'Question', status: 'complete' as const },
+    {
+      id: 'assistant_local',
+      parentId: 'user_local',
+      role: 'assistant' as const,
+      content: 'Answer',
+      status: 'complete' as const,
+    },
+  ]
+  harness.setDetail({
+    id: 'session_1',
+    title: 'Fixture feedback',
+    messages: projectChatMessages(localTree),
+    messageTree: localTree,
+  })
+  const controller = new DesktopChatController(harness.bridge, () => {})
+  controller.initialize()
+  await settle()
+  controller.activate('session_1')
+  await settle()
+
+  const remoteTree = [
+    { id: '10', parentId: null, role: 'user' as const, content: 'Question', status: 'complete' as const },
+    { id: '20', parentId: '10', role: 'assistant' as const, content: 'Answer', status: 'complete' as const },
+  ]
+  harness.setDetail({
+    id: 'session_1',
+    title: 'Fixture feedback',
+    messages: projectChatMessages(remoteTree),
+    messageTree: remoteTree,
+  })
+
+  await controller.setMessageFeedback('assistant_local', 'GOOD')
+  assert.equal(controller.getSnapshot().conversation?.messages[1]?.feedback, 'GOOD')
+  assert.equal(controller.getSnapshot().conversation?.messageTree?.[1]?.feedback, 'GOOD')
+
+  await controller.setMessageFeedback('assistant_local', 'BAD', 'nonsense', 'fixture detail')
+  assert.equal(controller.getSnapshot().conversation?.messages[1]?.feedback, 'BAD')
+  assert.equal(controller.getSnapshot().conversation?.messageTree?.[1]?.feedback, 'BAD')
+
+  await controller.setMessageFeedback('assistant_local', null)
+  assert.equal(controller.getSnapshot().conversation?.messages[1]?.feedback, undefined)
+  assert.equal(controller.getSnapshot().conversation?.messageTree?.[1]?.feedback, undefined)
+  assert.deepEqual(harness.calls.feedback, [
+    { conversationId: 'session_1', messageId: '20', feedbackType: 'GOOD' },
+    {
+      conversationId: 'session_1',
+      messageId: '20',
+      feedbackType: 'BAD',
+      feedbackTag: 'nonsense',
+      description: 'fixture detail',
+    },
+    { conversationId: 'session_1', messageId: '20', feedbackType: null },
+  ])
+  controller.dispose()
+})
+
+test('controller preserves feedback when the remote update fails', async () => {
+  const harness = createBridgeHarness()
+  harness.setDetail({
+    id: 'session_1',
+    title: 'Fixture feedback failure',
+    messages: [{
+      id: '2', role: 'assistant', content: 'Answer', status: 'complete', feedback: 'GOOD',
+    }],
+  })
+  harness.setFeedback(async () => { throw new Error('fixture feedback failure') })
+  const controller = new DesktopChatController(harness.bridge, () => {})
+  controller.initialize()
+  await settle()
+  controller.activate('session_1')
+  await settle()
+
+  await assert.rejects(controller.setMessageFeedback('2', null), /fixture feedback failure/)
+  assert.equal(controller.getSnapshot().conversation?.messages[0]?.feedback, 'GOOD')
+  assert.equal(controller.getSnapshot().conversationError, 'fixture feedback failure')
   controller.dispose()
 })
 

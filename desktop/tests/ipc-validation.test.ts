@@ -9,6 +9,7 @@ import {
   validateOptions,
   validateRegenerateMessageRequest,
   validateSendRequest,
+  validateSetMessageFeedbackRequest,
   validateTitle,
   validateUiState,
   validateUploadAttachmentRequest,
@@ -86,6 +87,39 @@ test('IPC validates text length, options, and UI mode', () => {
     messageId: '../1002',
     options: { thinkingEnabled: false, searchEnabled: true },
   }), /消息 ID/)
+  assert.deepEqual(validateSetMessageFeedbackRequest({
+    conversationId: 'session_1',
+    messageId: '1002',
+    feedbackType: 'BAD',
+    feedbackTag: 'nonsense',
+    description: '  fixture detail  ',
+  }), {
+    conversationId: 'session_1',
+    messageId: '1002',
+    feedbackType: 'BAD',
+    feedbackTag: 'nonsense',
+    description: 'fixture detail',
+  })
+  assert.deepEqual(validateSetMessageFeedbackRequest({
+    conversationId: 'session_1', messageId: '1002', feedbackType: null,
+  }), {
+    conversationId: 'session_1', messageId: '1002', feedbackType: null,
+  })
+  assert.throws(() => validateSetMessageFeedbackRequest({
+    conversationId: 'session_1', messageId: '1002', feedbackType: 'MAYBE',
+  }), /反馈类型/)
+  assert.throws(() => validateSetMessageFeedbackRequest({
+    conversationId: 'session_1', messageId: '1002', feedbackType: 'GOOD', feedbackTag: 'nonsense',
+  }), /只有不喜欢/)
+  assert.throws(() => validateSetMessageFeedbackRequest({
+    conversationId: 'session_1', messageId: '1002', feedbackType: 'BAD', feedbackTag: '../bad',
+  }), /反馈标签/)
+  assert.throws(() => validateSetMessageFeedbackRequest({
+    conversationId: 'session_1',
+    messageId: '1002',
+    feedbackType: 'BAD',
+    description: 'x'.repeat(2_001),
+  }), /描述过长/)
   assert.throws(() => validateOptions({ thinkingEnabled: 'yes', searchEnabled: false }), /选项/)
   const bytes = new Uint8Array([1, 2, 3]).buffer
   assert.deepEqual(validateUploadAttachmentRequest({

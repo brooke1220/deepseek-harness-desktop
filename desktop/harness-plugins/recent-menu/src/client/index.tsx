@@ -24,6 +24,10 @@ import { formatConversationTime } from './recent-menu-time'
 import css from './RecentMenu.module.css'
 
 const COLLAPSED_LIMIT = 5
+const CONVERSATION_CARD_DELAY_MS = 450
+const CONVERSATION_CARD_WIDTH = 244
+const CONVERSATION_CARD_GAP = 8
+const CONVERSATION_CARD_EDGE = 12
 const WORKSPACE_LABELS = new Set(['工作区', 'Workspaces'])
 const SESSION_TREE_LABELS = new Set(['会话', 'Sessions'])
 
@@ -94,55 +98,129 @@ function RecentConversationRow({
   onRename: (item: ConversationSummary) => void
 }) {
   const [menuOpen, setMenuOpen] = useState(false)
+  const [hoverCardPosition, setHoverCardPosition] = useState<{ left: number; top: number } | null>(null)
+  const row = useRef<HTMLDivElement | null>(null)
+  const hoverCard = useRef<HTMLDivElement | null>(null)
+  const hoverTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const relativeTime = formatConversationTime(item.updatedAt, now)
+  const hoverTime = relativeTime === '刚刚' ? relativeTime : `${relativeTime}前`
+
+  const cancelHoverTimer = (): void => {
+    if (hoverTimer.current === null) return
+    clearTimeout(hoverTimer.current)
+    hoverTimer.current = null
+  }
+  const hideHoverCard = (): void => {
+    cancelHoverTimer()
+    setHoverCardPosition(null)
+  }
+  const showHoverCard = (delayMs: number): void => {
+    cancelHoverTimer()
+    const show = (): void => {
+      hoverTimer.current = null
+      const bounds = row.current?.getBoundingClientRect()
+      if (bounds === undefined || menuOpen) return
+      const fitsRight = bounds.right + CONVERSATION_CARD_GAP + CONVERSATION_CARD_WIDTH
+        <= window.innerWidth - CONVERSATION_CARD_EDGE
+      const left = fitsRight
+        ? bounds.right + CONVERSATION_CARD_GAP
+        : Math.max(
+            CONVERSATION_CARD_EDGE,
+            bounds.left - CONVERSATION_CARD_GAP - CONVERSATION_CARD_WIDTH,
+          )
+      setHoverCardPosition({ left, top: Math.max(CONVERSATION_CARD_EDGE, bounds.top - 1) })
+    }
+    if (delayMs === 0) show()
+    else hoverTimer.current = setTimeout(show, delayMs)
+  }
+
+  useEffect(() => () => { cancelHoverTimer() }, [])
+  useEffect(() => {
+    if (!menuOpen) return
+    cancelHoverTimer()
+    setHoverCardPosition(null)
+  }, [menuOpen])
+  useLayoutEffect(() => {
+    const card = hoverCard.current
+    if (card === null || hoverCardPosition === null) return
+    const bounds = card.getBoundingClientRect()
+    const overflow = bounds.bottom - (window.innerHeight - CONVERSATION_CARD_EDGE)
+    if (overflow <= 0) return
+    setHoverCardPosition(position => position === null
+      ? null
+      : { ...position, top: Math.max(CONVERSATION_CARD_EDGE, position.top - overflow) })
+  }, [hoverCardPosition])
+
   return (
-    <div
-      className={`${css.item} ${menuOpen ? css.itemMenuOpen : ''}`}
-      data-conversation-id={item.id}
-    >
-      <button
-        type="button"
-        className={css.itemOpen}
-        title={item.title}
-        aria-current={active ? 'page' : undefined}
-        onClick={() => { onOpen(item.id) }}
+    <>
+      <div
+        ref={row}
+        className={`${css.item} ${menuOpen ? css.itemMenuOpen : ''}`}
+        data-conversation-id={item.id}
+        onMouseEnter={() => { showHoverCard(CONVERSATION_CARD_DELAY_MS) }}
+        onMouseLeave={hideHoverCard}
+        onFocusCapture={() => { showHoverCard(0) }}
+        onBlurCapture={event => {
+          if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return
+          hideHoverCard()
+        }}
       >
-        <span className={css.itemTitle}>{item.title}</span>
-        <span className={css.itemTime} title={new Date(item.updatedAt).toLocaleString('zh-CN')}>
-          {formatConversationTime(item.updatedAt, now)}
+        <button
+          type="button"
+          className={css.itemOpen}
+          aria-current={active ? 'page' : undefined}
+          onClick={() => { hideHoverCard(); onOpen(item.id) }}
+        >
+          <span className={css.itemTitle}>{item.title}</span>
+          <span className={css.itemTime}>
+            {relativeTime}
+          </span>
+        </button>
+        <span className={css.itemActions}>
+          <Menu
+            open={menuOpen}
+            portal
+            closeOnPointerLeave
+            items={[
+              { id: 'rename', label: '重命名', icon: <IconEditOutline16 size={16} />, disabled: pending },
+              { id: 'delete', label: '删除对话', icon: <IconTrashOutline16 size={16} />, disabled: pending },
+            ]}
+            onClose={() => { setMenuOpen(false) }}
+            onSelect={id => {
+              setMenuOpen(false)
+              if (id === 'rename') onRename(item)
+              if (id === 'delete') onDelete(item)
+            }}
+            anchor={(
+              <button
+                type="button"
+                className={css.itemActionButton}
+                aria-label={`对话“${item.title}”的操作`}
+                aria-expanded={menuOpen}
+                onClick={event => {
+                  event.stopPropagation()
+                  hideHoverCard()
+                  setMenuOpen(value => !value)
+                }}
+              >
+                <IconEllipsisOutline16 size={16} />
+              </button>
+            )}
+          />
         </span>
-      </button>
-      <span className={css.itemActions}>
-        <Menu
-          open={menuOpen}
-          portal
-          closeOnPointerLeave
-          items={[
-            { id: 'rename', label: '重命名', icon: <IconEditOutline16 size={16} />, disabled: pending },
-            { id: 'delete', label: '删除对话', icon: <IconTrashOutline16 size={16} />, disabled: pending },
-          ]}
-          onClose={() => { setMenuOpen(false) }}
-          onSelect={id => {
-            setMenuOpen(false)
-            if (id === 'rename') onRename(item)
-            if (id === 'delete') onDelete(item)
-          }}
-          anchor={(
-            <button
-              type="button"
-              className={css.itemActionButton}
-              aria-label={`对话“${item.title}”的操作`}
-              aria-expanded={menuOpen}
-              onClick={event => {
-                event.stopPropagation()
-                setMenuOpen(value => !value)
-              }}
-            >
-              <IconEllipsisOutline16 size={16} />
-            </button>
-          )}
-        />
-      </span>
-    </div>
+      </div>
+      {hoverCardPosition !== null && !menuOpen && createPortal((
+        <div
+          ref={hoverCard}
+          className={css.conversationHoverCard}
+          style={hoverCardPosition}
+          role="tooltip"
+        >
+          <div className={css.conversationHoverTitle}>{item.title}</div>
+          <div className={css.conversationHoverTime}>{hoverTime}</div>
+        </div>
+      ), document.body)}
+    </>
   )
 }
 

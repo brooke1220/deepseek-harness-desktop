@@ -705,6 +705,36 @@ test('adapter builds a signed preview URL from fetch_files metadata', async () =
   assert.equal(sourceUrl.searchParams.get('ty'), 'p')
 })
 
+test('adapter downloads signed text attachment previews without image-only negotiation', async () => {
+  const session = new FakeSession()
+  session.responses.push(
+    jsonResponse({
+      code: 0,
+      data: {
+        biz_data: {
+          files: [{
+            id: 'file_script',
+            file_name: 'AudioSet.js',
+            file_size: 24,
+            signed_path: '/file?file_id=file_script&state=script%20preview%20state&ty=r',
+          }],
+        },
+      },
+    }),
+    new Response('export const fixture = true', {
+      headers: { 'content-type': 'text/javascript', 'content-length': '27' },
+    }),
+  )
+
+  const preview = await adapter(session).getAttachmentPreview('file_script')
+
+  assert.equal(preview.mimeType, 'text/javascript')
+  assert.equal(new TextDecoder().decode(preview.bytes), 'export const fixture = true')
+  assert.equal(new Headers(session.calls[1]?.init.headers).get('accept'), '*/*')
+  const sourceUrl = new URL(session.calls[1]?.url ?? '')
+  assert.equal(sourceUrl.searchParams.get('ty'), 'r')
+})
+
 test('adapter regenerates an assistant message with the official payload and completion PoW target', async () => {
   const session = new FakeSession()
   session.responses.push(
@@ -868,6 +898,88 @@ test('adapter preserves string wire message IDs for compatible accounts', async 
   const fetched = await adapter(session).getConversation('session_1')
   assert.equal(fetched.detail.messages[0]?.id, 'message_1')
   assert.equal(fetched.lastMessageId, 'message_1')
+})
+
+test('adapter sends mutually exclusive message feedback payloads', async () => {
+  const session = new FakeSession()
+  session.responses.push(
+    jsonResponse({ code: 0, data: { biz_data: {} } }),
+    jsonResponse({ code: 0, data: { biz_data: {} } }),
+    jsonResponse({ code: 0, data: { biz_data: {} } }),
+  )
+  const client = adapter(session)
+
+  await client.setMessageFeedback('session_1', 2, 'GOOD')
+  await client.setMessageFeedback('session_1', 2, 'BAD', 'nonsense', 'fixture detail')
+  await client.setMessageFeedback('session_1', 2, null)
+
+  assert.deepEqual(session.calls.map(call => ({
+    url: call.url,
+    method: call.init.method,
+    body: JSON.parse(String(call.init.body)),
+  })), [
+    {
+      url: 'https://chat.deepseek.com/api/v0/chat/message_feedback',
+      method: 'POST',
+      body: { chat_session_id: 'session_1', message_id: 2, feedback_type: 'GOOD' },
+    },
+    {
+      url: 'https://chat.deepseek.com/api/v0/chat/message_feedback',
+      method: 'POST',
+      body: {
+        chat_session_id: 'session_1',
+        message_id: 2,
+        feedback_type: 'BAD',
+        feedback_tag: 'nonsense',
+        description: 'fixture detail',
+      },
+    },
+    {
+      url: 'https://chat.deepseek.com/api/v0/chat/message_feedback',
+      method: 'POST',
+      body: { chat_session_id: 'session_1', message_id: 2, feedback_type: null },
+    },
+  ])
+})
+
+test('adapter restores supported historical feedback and rejects unknown values', async () => {
+  const session = new FakeSession()
+  session.responses.push(jsonResponse({
+    code: 0,
+    data: {
+      biz_data: {
+        chat_session: { id: 'session_1', title: 'Feedback' },
+        chat_messages: [{
+          message_id: 2,
+          role: 'ASSISTANT',
+          content: 'Fixture answer',
+          feedback_type: 'GOOD',
+        }],
+      },
+    },
+  }))
+  const fetched = await adapter(session).getConversation('session_1')
+  assert.equal(fetched.detail.messages[0]?.feedback, 'GOOD')
+
+  const changed = new FakeSession()
+  changed.responses.push(jsonResponse({
+    code: 0,
+    data: {
+      biz_data: {
+        chat_session: { id: 'session_1', title: 'Feedback' },
+        chat_messages: [{
+          message_id: 2,
+          role: 'ASSISTANT',
+          content: 'Fixture answer',
+          feedback_type: 'UNKNOWN',
+        }],
+      },
+    },
+  }))
+  await assert.rejects(
+    adapter(changed).getConversation('session_1'),
+    /feedback_type is unsupported/,
+  )
 })
 
 test('adapter classifies HTTP and envelope failures without exposing response bodies', async () => {

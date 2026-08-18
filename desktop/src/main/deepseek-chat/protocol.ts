@@ -10,6 +10,7 @@ import {
   type ConversationMode,
   type ConversationPage,
   type ConversationSummary,
+  type MessageFeedback,
   type UploadAttachmentRequest,
   type UploadedAttachment,
 } from '../../shared/deepseek-chat'
@@ -18,7 +19,7 @@ export const DEEPSEEK_CHAT_ORIGIN = 'https://chat.deepseek.com'
 export const DEEPSEEK_SIGN_IN_URL = `${DEEPSEEK_CHAT_ORIGIN}/sign_in`
 export const DEEPSEEK_API_BASE = `${DEEPSEEK_CHAT_ORIGIN}/api/v0`
 const DEEPSEEK_FILE_ORIGIN = 'https://files.deepseeksvc.com'
-export const DEEPSEEK_PROTOCOL_REVISION = 'web-v0-2026-08-18.22'
+export const DEEPSEEK_PROTOCOL_REVISION = 'web-v0-2026-08-18.24'
 
 export class DeepSeekAuthError extends Error {}
 export class DeepSeekRateLimitError extends Error {}
@@ -90,6 +91,14 @@ function messageId(value: unknown, label: string): WireMessageId {
 
 function optionalString(value: unknown): string | undefined {
   return typeof value === 'string' && value !== '' ? value : undefined
+}
+
+function messageFeedback(value: unknown, index: number): MessageFeedback | undefined {
+  if (value === undefined || value === null) return undefined
+  if (value === 'GOOD' || value === 'BAD') return value
+  throw new DeepSeekProtocolError(
+    `message[${index}].feedback_type is unsupported (${DEEPSEEK_PROTOCOL_REVISION})`,
+  )
 }
 
 async function httpErrorDetail(response: Response): Promise<string | undefined> {
@@ -283,7 +292,7 @@ function normalizedAttachmentPreviewUrl(value: string): string | undefined {
   }
 }
 
-function deepSeekSignedPathPreviewUrl(value: string): string | undefined {
+function deepSeekSignedPathPreviewUrl(value: string, defaultType: 'p' | 'r'): string | undefined {
   try {
     const candidate = value.startsWith('/')
       ? new URL(value.startsWith('/api/') ? value : `/api${value}`, DEEPSEEK_FILE_ORIGIN)
@@ -295,18 +304,20 @@ function deepSeekSignedPathPreviewUrl(value: string): string | undefined {
       || optionalString(candidate.searchParams.get('state')) === undefined) {
       return undefined
     }
-    candidate.searchParams.set('ty', 'p')
+    if (optionalString(candidate.searchParams.get('ty')) === undefined) {
+      candidate.searchParams.set('ty', defaultType)
+    }
     return candidate.toString()
   } catch {
     return undefined
   }
 }
 
-function attachmentPreviewUrl(value: unknown, depth = 0): string | undefined {
+function attachmentPreviewUrl(value: unknown, defaultType: 'p' | 'r', depth = 0): string | undefined {
   if (depth >= 5 || value === null || value === undefined) return undefined
   if (Array.isArray(value)) {
     for (const item of value) {
-      const candidate = attachmentPreviewUrl(item, depth + 1)
+      const candidate = attachmentPreviewUrl(item, defaultType, depth + 1)
       if (candidate !== undefined) return candidate
     }
     return undefined
@@ -317,13 +328,13 @@ function attachmentPreviewUrl(value: unknown, depth = 0): string | undefined {
     const normalizedKey = key.toLowerCase()
     if (!ATTACHMENT_PREVIEW_KEYS.has(normalizedKey) || typeof raw !== 'string') continue
     const candidate = normalizedKey === 'signed_path'
-      ? deepSeekSignedPathPreviewUrl(raw)
+      ? deepSeekSignedPathPreviewUrl(raw, defaultType)
       : normalizedAttachmentPreviewUrl(raw)
     if (candidate !== undefined) return candidate
   }
   for (const raw of Object.values(item)) {
     if (typeof raw !== 'object' || raw === null) continue
-    const candidate = attachmentPreviewUrl(raw, depth + 1)
+    const candidate = attachmentPreviewUrl(raw, defaultType, depth + 1)
     if (candidate !== undefined) return candidate
   }
   return undefined
@@ -357,7 +368,8 @@ function chatAttachment(value: unknown, index: number): ChatAttachment | undefin
     || optionalString(item.mime_type)?.startsWith('image/') === true
     || optionalString(item.content_type)?.startsWith('image/') === true
     || isImageFileName(name)
-  const previewUrl = attachmentPreviewUrl(item) ?? (image ? deepSeekImagePreviewUrl(item, fileId) : undefined)
+  const previewUrl = attachmentPreviewUrl(item, image ? 'p' : 'r')
+    ?? (image ? deepSeekImagePreviewUrl(item, fileId) : undefined)
   return {
     id: fileId ?? `history-file-${index}-${name}`,
     ...(fileId === undefined ? {} : { fileId }),
@@ -519,6 +531,7 @@ function message(
   const fragments = messageFragments(item.fragments, index, role)
   const content = structuredText(item.content) ?? fragments.content ?? ''
   const reasoning = optionalString(item.thinking_content) ?? fragments.reasoning
+  const feedback = messageFeedback(item.feedback_type, index)
   if (role === 'user' && content === '' && attachments.length === 0) {
     throw new DeepSeekProtocolError(
       `message[${index}] user content is missing (${DEEPSEEK_PROTOCOL_REVISION})`,
@@ -538,6 +551,7 @@ function message(
         : { reasoningDurationSeconds: fragments.reasoningDurationSeconds }),
       ...(sources === undefined || sources.length === 0 ? {} : { sources }),
       ...(attachments.length === 0 ? {} : { attachments }),
+      ...(feedback === undefined ? {} : { feedback }),
       status: 'complete',
     },
   }
@@ -1025,6 +1039,29 @@ export class DeepSeekWebAdapter {
     }
   }
 
+  public async setMessageFeedback(
+    conversationId: string,
+    messageId: WireMessageId,
+    feedbackType: MessageFeedback | null,
+    feedbackTag?: string,
+    description?: string,
+  ): Promise<void> {
+    await this.json('/chat/message_feedback', {
+      method: 'POST',
+      body: JSON.stringify({
+        chat_session_id: conversationId,
+        message_id: messageId,
+        feedback_type: feedbackType,
+        ...(feedbackType === 'BAD' && feedbackTag !== undefined
+          ? { feedback_tag: feedbackTag }
+          : {}),
+        ...(feedbackType === 'BAD' && description !== undefined
+          ? { description }
+          : {}),
+      }),
+    })
+  }
+
   public async getAttachmentPreview(
     fileId: string,
     signal?: AbortSignal,
@@ -1042,7 +1079,7 @@ export class DeepSeekWebAdapter {
         .find(value => value.id === fileId || value.file_id === fileId)
       if (rawFile === undefined) throw new DeepSeekRequestError('找不到这个附件', 404)
       const parsed = chatAttachment(rawFile, 0)
-      sourceUrl = parsed?.previewUrl ?? attachmentPreviewUrl(rawFile)
+      sourceUrl = parsed?.previewUrl ?? attachmentPreviewUrl(rawFile, parsed?.kind === 'image' ? 'p' : 'r')
       mimeType = parsed?.mimeType
       if (sourceUrl !== undefined) this.attachmentPreviewSources.set(fileId, sourceUrl)
     }
@@ -1056,7 +1093,7 @@ export class DeepSeekWebAdapter {
       credentials: deepSeekHost ? 'include' : 'omit',
       signal,
       headers: {
-        accept: 'image/*',
+        accept: '*/*',
         referer: `${DEEPSEEK_CHAT_ORIGIN}/`,
         ...(deepSeekHost ? this.getAuthHeaders() : {}),
       },
