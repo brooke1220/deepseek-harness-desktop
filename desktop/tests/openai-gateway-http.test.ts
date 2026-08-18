@@ -13,6 +13,7 @@ import type {
 import { stream as streamCompletions } from '../../harness/node_modules/.pnpm/node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js'
 import { stream as streamResponses } from '../../harness/node_modules/.pnpm/node_modules/@earendil-works/pi-ai/dist/api/openai-responses.js'
 import type { AuthStatus } from '../src/shared/deepseek-chat'
+import { DeepSeekRateLimitError } from '../src/main/deepseek-chat/protocol'
 import { OpenAIGateway } from '../src/main/openai-gateway/gateway'
 import { OpenAIGatewaySettingsStore } from '../src/main/openai-gateway/settings'
 import type { OpenAIGatewayUpstream } from '../src/main/openai-gateway/types'
@@ -122,6 +123,7 @@ describe('OpenAI gateway HTTP compatibility', () => {
   let unavailableReason: string | undefined
   const deleted: string[] = []
   let conversation = 0
+  let outputBoundaryAborts = 0
 
   before(async () => {
     try {
@@ -144,10 +146,24 @@ describe('OpenAI gateway HTTP compatibility', () => {
       }),
       complete: async (_id, prompt, _options, _mode, _files, signal, onDelta) => {
         signal.throwIfAborted()
-        if (prompt.includes('WAIT_FOR_CANCEL')) {
+        if (prompt.includes('FAIL_RATE_LIMIT')) throw new DeepSeekRateLimitError('test rate limit')
+        if (prompt.includes('WAIT_FOR_CANCEL') || prompt.includes('WAIT_FOR_TIMEOUT')) {
           await new Promise<void>((_resolve, reject) => {
-            signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true })
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true })
           })
+        }
+        if (prompt.includes('STOP_THEN_TOOL')) {
+          onDelta({
+            type: 'content',
+            delta: 'visible STOP <|DSML|tool_calls><|DSML|invoke name="weather"><|DSML|arguments><![CDATA[{"city":"Paris"}]]></|DSML|arguments></|DSML|invoke></|DSML|tool_calls>',
+          })
+          if (signal.aborted) outputBoundaryAborts += 1
+          signal.throwIfAborted()
+        }
+        if (prompt.includes('REASONING_LIMIT')) {
+          onDelta({ type: 'reasoning', delta: 'abcdefgh' })
+          if (signal.aborted) outputBoundaryAborts += 1
+          signal.throwIfAborted()
         }
         onDelta({ type: 'reasoning', delta: 'Think.' })
         if (prompt.includes('"role":"tool"')) {
@@ -165,6 +181,8 @@ describe('OpenAI gateway HTTP compatibility', () => {
         settings,
         databasePath: join(directory, 'gateway.sqlite'),
         publish: () => {},
+        executionTimeoutMs: 250,
+        modelDiscoveryTimeoutMs: 1_000,
       })
       await gateway.initialize()
       baseUrl = gateway.getStatus().baseUrl
@@ -209,6 +227,102 @@ describe('OpenAI gateway HTTP compatibility', () => {
     assert.match(text, /Hello from DeepSeek/)
     assert.match(text, /prompt_tokens/)
     assert.match(text, /data: \[DONE\]/)
+  })
+
+  it('aborts at stop and token boundaries without returning later tool calls', async context => {
+    if (unavailableReason !== undefined) { context.skip(unavailableReason); return }
+    const stopped = await fetch(`${baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'deepseek-chat',
+        stop: 'STOP',
+        messages: [{ role: 'user', content: 'STOP_THEN_TOOL' }],
+        tools: [{
+          type: 'function',
+          function: { name: 'weather', parameters: weatherTool.parameters },
+        }],
+      }),
+    }).then(async response => {
+      assert.equal(response.status, 200)
+      return await response.json() as {
+        choices: Array<{ finish_reason: string; message: { content: string; tool_calls?: unknown[] } }>
+      }
+    })
+    assert.equal(stopped.choices[0]?.finish_reason, 'stop')
+    assert.equal(stopped.choices[0]?.message.content, 'visible ')
+    assert.equal(stopped.choices[0]?.message.tool_calls, undefined)
+
+    const limited = await fetch(`${baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'deepseek-chat', max_tokens: 1,
+        messages: [{ role: 'user', content: 'REASONING_LIMIT' }],
+      }),
+    }).then(async response => {
+      assert.equal(response.status, 200)
+      return await response.json() as {
+        choices: Array<{ finish_reason: string; message: { reasoning_content?: string } }>
+      }
+    })
+    assert.equal(limited.choices[0]?.finish_reason, 'length')
+    assert.equal(limited.choices[0]?.message.reasoning_content, 'abcd')
+    assert.equal(outputBoundaryAborts, 2)
+  })
+
+  it('preserves Responses error statuses and enforces the execution deadline', async context => {
+    if (unavailableReason !== undefined) { context.skip(unavailableReason); return }
+    const limited = await fetch(`${baseUrl}/responses`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-chat', input: 'FAIL_RATE_LIMIT' }),
+    })
+    assert.equal(limited.status, 429)
+    assert.equal((await limited.json() as { error: { code: string } }).error.code, 'rate_limit_exceeded')
+
+    const timedOut = await fetch(`${baseUrl}/responses`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-chat', input: 'WAIT_FOR_TIMEOUT' }),
+    })
+    assert.equal(timedOut.status, 504)
+    const timeoutBody = await timedOut.json() as {
+      status: string
+      error: { code: string }
+    }
+    assert.equal(timeoutBody.status, 'failed')
+    assert.equal(timeoutBody.error.code, 'gateway_timeout')
+  })
+
+  it('rejects non-object JSON bodies as invalid requests', async context => {
+    if (unavailableReason !== undefined) { context.skip(unavailableReason); return }
+    const response = await fetch(`${baseUrl}/responses`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
+      body: 'null',
+    })
+    assert.equal(response.status, 400)
+    assert.equal((await response.json() as { error: { param: string } }).error.param, 'body')
+  })
+
+  it('rejects private attachment targets before connecting', async context => {
+    if (unavailableReason !== undefined) { context.skip(unavailableReason); return }
+    for (const fileUrl of ['https://127.0.0.1/secret', 'https://[::ffff:7f00:1]/secret']) {
+      const response = await fetch(`${baseUrl}/responses`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: 'deepseek-chat',
+          input: [{
+            role: 'user',
+            content: [{ type: 'input_file', filename: 'secret.txt', file_url: fileUrl }],
+          }],
+        }),
+      })
+      assert.equal(response.status, 400)
+      assert.match((await response.json() as { error: { message: string } }).error.message, /private address/)
+    }
   })
 
   it('returns Responses tool events and supports stored replay', async context => {
@@ -291,5 +405,33 @@ describe('OpenAI gateway HTTP compatibility', () => {
       method: 'DELETE', headers: { authorization: `Bearer ${apiKey}` },
     }).then(async response => await response.json()) as { deleted: boolean }
     assert.equal(removed.deleted, true)
+  })
+
+  it('does not continue from a cancelled in-progress response', async context => {
+    if (unavailableReason !== undefined) { context.skip(unavailableReason); return }
+    const created = await fetch(`${baseUrl}/responses`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'deepseek-chat', input: 'WAIT_FOR_CANCEL', background: true, store: true,
+      }),
+    }).then(async response => await response.json()) as { id: string }
+
+    const continuation = fetch(`${baseUrl}/responses`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'deepseek-chat', input: 'must not run', previous_response_id: created.id,
+      }),
+    })
+    await fetch(`${baseUrl}/responses/${created.id}/cancel`, {
+      method: 'POST', headers: { authorization: `Bearer ${apiKey}` },
+    })
+    const rejected = await continuation
+    assert.equal(rejected.status, 409)
+    assert.equal(
+      (await rejected.json() as { error: { code: string } }).error.code,
+      'previous_response_not_ready',
+    )
   })
 })

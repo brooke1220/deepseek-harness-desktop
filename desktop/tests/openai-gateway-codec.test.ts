@@ -61,8 +61,31 @@ describe('OpenAI gateway codec', () => {
     assert.equal(normalized.stream, true)
     assert.match(normalized.prompt, /"required":\["city"\]/)
     assert.match(normalized.prompt, /function_call_output|sunny/)
+    assert.match(normalized.prompt, /"tool_calls":\[/)
+    assert.doesNotMatch(normalized.prompt, /"tool_call":\{/)
     assert.equal(normalized.tools[0]?.name, 'weather')
     assert.equal(normalized.previousResponseId, 'resp_previous')
+  })
+
+  it('stores Responses by default and prunes old transcript turns to the model limit', () => {
+    const baseModel = buildModelCatalog([{ modelType: 'default', thinking: false, search: false }])
+      .find(candidate => candidate.id === 'deepseek-chat')!
+    const model = { ...baseModel, contextWindow: 240 }
+    const previousTranscript: Array<Record<string, unknown>> = []
+    for (let index = 0; index < 8; index += 1) {
+      previousTranscript.push(
+        { role: 'user', content: `old question ${index} ${'x'.repeat(80)}` },
+        { role: 'assistant', content: `old answer ${index} ${'y'.repeat(80)}` },
+      )
+    }
+    const normalized = normalizeResponsesRequest({
+      model: 'deepseek-chat',
+      input: 'current question',
+    }, model, previousTranscript)
+    assert.equal(normalized.store, true)
+    assert.ok(normalized.transcript.length < previousTranscript.length + 1)
+    assert.equal(normalized.transcript.at(-1)?.content, 'current question')
+    assert.ok(estimateTokens(normalized.prompt) <= model.contextWindow)
   })
 
   it('rejects controls that the web backend cannot honor', () => {
@@ -72,6 +95,33 @@ describe('OpenAI gateway codec', () => {
       model: 'deepseek-chat', input: 'hello', temperature: 0.2,
     }, model), (error: unknown) => (
       error instanceof OpenAIRequestError && error.code === 'unsupported_parameter'
+    ))
+  })
+
+  it('rejects JSON Schema keywords that the gateway cannot validate', () => {
+    const model = buildModelCatalog([{ modelType: 'default', thinking: false, search: false }])
+      .find(candidate => candidate.id === 'deepseek-chat')!
+    assert.throws(() => normalizeResponsesRequest({
+      model: 'deepseek-chat',
+      input: 'hello',
+      tools: [{
+        type: 'function',
+        name: 'lookup',
+        parameters: {
+          type: 'object',
+          properties: { email: { type: 'string', format: 'email' } },
+        },
+      }],
+    }, model), (error: unknown) => (
+      error instanceof OpenAIRequestError && error.code === 'unsupported_schema_keyword'
+    ))
+
+    assert.throws(() => normalizeResponsesRequest({
+      model: 'deepseek-chat',
+      input: 'hello',
+      text: { format: { type: 'json_schema', schema: { $ref: '#/$defs/result' } } },
+    }, model), (error: unknown) => (
+      error instanceof OpenAIRequestError && error.code === 'unsupported_schema_keyword'
     ))
   })
 
@@ -138,6 +188,7 @@ describe('OpenAI gateway codec', () => {
     const limiter = new TextLimiter(['END'], undefined)
     assert.equal(limiter.push('answer E'), 'answer')
     assert.equal(limiter.push('ND hidden'), ' ')
+    assert.equal(limiter.boundaryReached, true)
     assert.equal(limiter.finish(), '')
     assert.equal(limiter.text, 'answer ')
   })

@@ -75,6 +75,8 @@ pnpm build:win         # 在 Windows 上生成当前架构的 NSIS
 
 网关复用应用内 `persist:deepseek-chat` 登录，不保存 DeepSeek 密码，也不会把 Cookie 或网页 Token 暴露给 Harness。每次请求使用独立的临时 DeepSeek 云端会话并在结束后删除；Responses 的 `store: true` 记录和异常退出后的待清理会话保存在本地 SQLite 中。工具调用通过结构化提示模拟，可靠性低于原生 Tool Calling；DeepSeek 网页私有协议、账号并发限制和服务条款仍然适用。
 
+排队和上游执行共用 10 分钟总时限，超时返回 504；`stop` 或输出 token 上限会立即停止上游生成，并且不会接受边界之后的工具调用。远程附件只允许公共 HTTPS 地址，下载连接固定到校验过的解析地址以阻止 DNS 重绑定。JSON Schema 仅接受网关能够实际校验的关键字，包含 `$ref`、`format` 等未支持关键字的请求会返回 400，而不会静默忽略约束。
+
 ## 目录职责
 
 ```text

@@ -437,16 +437,21 @@ function normalizeResponseInput(
     if (item.type === 'function_call') {
       transcript.push({
         role: 'assistant',
-        tool_call: {
+        content: null,
+        tool_calls: [{
           id: item.call_id,
-          name: item.name,
-          arguments: item.arguments,
-        },
+          type: 'function',
+          function: {
+            name: item.name,
+            arguments: item.arguments,
+          },
+        }],
       })
       continue
     }
     if (item.type === 'function_call_output') {
-      let output = typeof item.output === 'string' ? item.output : JSON.stringify(item.output)
+      const serializedOutput = typeof item.output === 'string' ? item.output : JSON.stringify(item.output)
+      let output = serializedOutput ?? ''
       const remaining = Math.max(0, TOOL_RESULT_TOTAL_LIMIT - toolResultBytes)
       output = truncateUtf8(output, Math.min(TOOL_RESULT_LIMIT, remaining))
       toolResultBytes += Buffer.byteLength(output, 'utf8')
@@ -505,6 +510,91 @@ function buildPrompt(
   return sections.join('\n')
 }
 
+const CONTEXT_TRUNCATION_MARKER = '\n[tool result truncated by DeepSeek Desktop]'
+
+function truncateContextText(value: string, maxTokens: number): string {
+  if (maxTokens <= 0) return ''
+  if (estimateTokens(value) <= maxTokens) return value
+  const markerTokens = estimateTokens(CONTEXT_TRUNCATION_MARKER)
+  const contentTokens = Math.max(0, maxTokens - markerTokens)
+  let low = 0
+  let high = value.length
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2)
+    if (estimateTokens(value.slice(0, middle)) <= contentTokens) low = middle
+    else high = middle - 1
+  }
+  const prefix = value.slice(0, low)
+  return `${prefix}${CONTEXT_TRUNCATION_MARKER}`
+}
+
+function removeOldestTranscriptTurn(transcript: Array<Record<string, unknown>>): boolean {
+  let lastUser = -1
+  for (let index = transcript.length - 1; index >= 0; index -= 1) {
+    if (transcript[index]?.role === 'user') {
+      lastUser = index
+      break
+    }
+  }
+  const protectedStart = lastUser >= 0 ? lastUser : Math.max(0, transcript.length - 1)
+  let start = transcript.findIndex((item, index) => (
+    index < protectedStart && item.role !== 'system' && item.role !== 'developer'
+  ))
+  if (start < 0) return false
+  let end = start + 1
+  while (end < protectedStart && transcript[end]?.role !== 'user') end += 1
+  transcript.splice(start, end - start)
+  return true
+}
+
+function fitPromptToContext(
+  transcript: readonly Record<string, unknown>[],
+  tools: readonly GatewayTool[],
+  toolChoice: NormalizedGatewayRequest['toolChoice'],
+  parallelToolCalls: boolean,
+  structuredSchema: Record<string, unknown> | undefined,
+  contextWindow: number,
+  promptSuffix = '',
+): { transcript: Array<Record<string, unknown>>; prompt: string } {
+  const candidate = transcript.map(item => ({ ...item }))
+  const prompt = (): string => `${buildPrompt(candidate, tools, toolChoice, parallelToolCalls, structuredSchema)}${promptSuffix}`
+  if (estimateTokens(prompt()) <= contextWindow) return { transcript: candidate, prompt: prompt() }
+
+  while (removeOldestTranscriptTurn(candidate) && estimateTokens(prompt()) > contextWindow) {
+    // Drop complete oldest turns before touching the current request.
+  }
+
+  if (estimateTokens(prompt()) > contextWindow) {
+    let changed = true
+    while (estimateTokens(prompt()) > contextWindow && changed) {
+      changed = false
+      for (const item of candidate) {
+        if (item.role !== 'tool' || typeof item.content !== 'string') continue
+        const current = item.content
+        const currentTokens = estimateTokens(current)
+        if (currentTokens <= 64) continue
+        const next = truncateContextText(current, Math.max(32, Math.floor(currentTokens / 2)))
+        if (next === current) continue
+        item.content = next
+        changed = true
+        if (estimateTokens(prompt()) <= contextWindow) break
+      }
+    }
+  }
+
+  const finalPrompt = prompt()
+  if (estimateTokens(finalPrompt) > contextWindow) {
+    throw new OpenAIRequestError(
+      `Input exceeds the ${contextWindow}-token context window after pruning`,
+      400,
+      'invalid_request_error',
+      'input',
+      'context_length_exceeded',
+    )
+  }
+  return { transcript: candidate, prompt: finalPrompt }
+}
+
 function maxOutput(body: Record<string, unknown>, model: GatewayModel, kind: 'chat' | 'responses'): number | undefined {
   const key = kind === 'chat'
     ? (body.max_completion_tokens === undefined ? 'max_tokens' : 'max_completion_tokens')
@@ -536,10 +626,18 @@ export function normalizeChatRequest(bodyValue: unknown, model: GatewayModel): N
   const toolChoice = parseToolChoice(body.tool_choice, tools)
   const parallelToolCalls = optionalBoolean(body.parallel_tool_calls, true, 'parallel_tool_calls')
   const structuredSchema = parseStructuredSchema(body, 'chat')
+  const fitted = fitPromptToContext(
+    transcript,
+    tools,
+    toolChoice,
+    parallelToolCalls,
+    structuredSchema,
+    model.contextWindow,
+  )
   return {
     model: model.id,
-    transcript,
-    prompt: buildPrompt(transcript, tools, toolChoice, parallelToolCalls, structuredSchema),
+    transcript: fitted.transcript,
+    prompt: fitted.prompt,
     tools,
     toolChoice,
     parallelToolCalls,
@@ -551,7 +649,7 @@ export function normalizeChatRequest(bodyValue: unknown, model: GatewayModel): N
     stream: optionalBoolean(body.stream, false, 'stream'),
     background: false,
     metadata: {},
-    inputItems: transcript.map(item => ({ id: `item_${randomUUID()}`, ...item })),
+    inputItems: fitted.transcript.map(item => ({ id: `item_${randomUUID()}`, ...item })),
   }
 }
 
@@ -581,7 +679,7 @@ export function normalizeResponsesRequest(
   const parallelToolCalls = optionalBoolean(body.parallel_tool_calls, true, 'parallel_tool_calls')
   const structuredSchema = parseStructuredSchema(body, 'responses')
   const background = optionalBoolean(body.background, false, 'background')
-  const store = optionalBoolean(body.store, background, 'store')
+  const store = optionalBoolean(body.store, true, 'store')
   if (background && !store) {
     throw new OpenAIRequestError('background responses require store=true', 400, 'invalid_request_error', 'store')
   }
@@ -589,10 +687,19 @@ export function normalizeResponsesRequest(
     throw new OpenAIRequestError('background responses cannot stream', 400, 'invalid_request_error', 'stream')
   }
   const reasoning = objectOrUndefined(body.reasoning)
-  const prompt = buildPrompt(transcript, tools, toolChoice, parallelToolCalls, structuredSchema)
+  const fitted = fitPromptToContext(
+    transcript,
+    tools,
+    toolChoice,
+    parallelToolCalls,
+    structuredSchema,
+    model.contextWindow,
+    reasoning?.effort === 'none' && model.thinkingEnabled ? '\nKeep internal reasoning concise.' : '',
+  )
+  const prompt = fitted.prompt
   return {
     model: model.id,
-    transcript,
+    transcript: fitted.transcript,
     prompt,
     tools,
     toolChoice,
@@ -607,9 +714,6 @@ export function normalizeResponsesRequest(
     metadata: parseMetadata(body.metadata),
     inputItems: normalized.inputItems,
     previousResponseId,
-    ...(reasoning?.effort === 'none' && model.thinkingEnabled
-      ? { prompt: `${prompt}\nKeep internal reasoning concise.` }
-      : {}),
   }
 }
 

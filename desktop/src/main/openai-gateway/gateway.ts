@@ -55,6 +55,8 @@ interface OpenAIGatewayOptions {
   settings: OpenAIGatewaySettingsStore
   databasePath: string
   publish: (status: OpenAIGatewayStatus) => void
+  executionTimeoutMs?: number | undefined
+  modelDiscoveryTimeoutMs?: number | undefined
 }
 
 interface ActiveResponse {
@@ -417,7 +419,21 @@ function failedResponse(
     completed_at: Math.floor(Date.now() / 1000),
     error: cancelled ? null : normalized.body.error,
     incomplete_details: cancelled ? { reason: 'cancelled' } : null,
+    _http_status: normalized.status,
   }
+}
+
+function requestBodyObject(value: unknown): Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new OpenAIRequestError('body must be an object', 400, 'invalid_request_error', 'body')
+  }
+  return value as Record<string, unknown>
+}
+
+function isExplicitCancellation(signal: AbortSignal, error: unknown): boolean {
+  if (!signal.aborted) return false
+  if (signal.reason instanceof GatewayTimeoutError || error instanceof GatewayTimeoutError) return false
+  return true
 }
 
 function isPrivateIpv4(address: string): boolean {
@@ -431,56 +447,146 @@ function isPrivateIpv4(address: string): boolean {
     || a === 100 && b! >= 64 && b! <= 127
 }
 
+function ipv6Words(address: string): number[] | undefined {
+  const source = address.split('%', 1)[0]!.toLowerCase()
+  if (source === '' || source.split('::').length > 2) return undefined
+  const expand = (part: string): number[] | undefined => {
+    if (part === '') return []
+    const result: number[] = []
+    for (const token of part.split(':')) {
+      if (token.includes('.')) {
+        const bytes = token.split('.').map(Number)
+        if (bytes.length !== 4 || bytes.some(byte => !Number.isInteger(byte) || byte < 0 || byte > 255)) {
+          return undefined
+        }
+        result.push(bytes[0]! * 256 + bytes[1]!, bytes[2]! * 256 + bytes[3]!)
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(token)) return undefined
+        result.push(Number.parseInt(token, 16))
+      }
+    }
+    return result
+  }
+  const [leftSource, rightSource] = source.split('::')
+  const left = expand(leftSource!)
+  const right = expand(rightSource ?? '')
+  if (left === undefined || right === undefined) return undefined
+  if (rightSource === undefined) return left.length === 8 ? left : undefined
+  const missing = 8 - left.length - right.length
+  if (missing < 1) return undefined
+  return [...left, ...new Array<number>(missing).fill(0), ...right]
+}
+
+function embeddedIpv4(words: readonly number[], offset: number): string {
+  const high = words[offset]!
+  const low = words[offset + 1]!
+  return `${high >> 8}.${high & 0xff}.${low >> 8}.${low & 0xff}`
+}
+
 function isPrivateIp(address: string): boolean {
   const version = isIP(address)
   if (version === 4) return isPrivateIpv4(address)
   if (version !== 6) return true
-  const normalized = address.toLowerCase()
-  if (normalized === '::1' || normalized === '::') return true
-  if (normalized.startsWith('fc') || normalized.startsWith('fd')) return true
-  if (/^fe[89ab]/.test(normalized)) return true
-  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(normalized)
-  return mapped !== null ? isPrivateIpv4(mapped[1]!) : false
+  const words = ipv6Words(address)
+  if (words === undefined) return true
+  if (words.every(word => word === 0) || words.slice(0, 7).every(word => word === 0) && words[7] === 1) return true
+  if ((words[0]! & 0xfe00) === 0xfc00) return true
+  if ((words[0]! & 0xffc0) === 0xfe80 || (words[0]! & 0xffc0) === 0xfec0) return true
+  if ((words[0]! & 0xff00) === 0xff00) return true
+
+  const mapped = words.slice(0, 5).every(word => word === 0) && words[5] === 0xffff
+  const compatible = words.slice(0, 6).every(word => word === 0)
+  if (mapped || compatible) return isPrivateIpv4(embeddedIpv4(words, 6))
+  if (words[0] === 0x64 && words[1] === 0xff9b && words.slice(2, 6).every(word => word === 0)) {
+    return isPrivateIpv4(embeddedIpv4(words, 6))
+  }
+  if (words[0] === 0x2002) return isPrivateIpv4(embeddedIpv4(words, 1))
+  return false
 }
 
-async function assertPublicHttps(rawUrl: string): Promise<URL> {
+interface PublicHttpsTarget {
+  url: URL
+  hostname: string
+  address: string
+}
+
+interface AttachmentHttpResponse {
+  status: number
+  location?: string | undefined
+  mimeType?: string | undefined
+  bytes?: Buffer | undefined
+}
+
+async function publicHttpsTarget(rawUrl: string, signal: AbortSignal): Promise<PublicHttpsTarget> {
   const url = new URL(rawUrl)
   if (url.protocol !== 'https:' || url.username !== '' || url.password !== '') {
     throw new OpenAIRequestError('Attachment URL must be public HTTPS', 400, 'invalid_request_error')
   }
-  const hostname = url.hostname.toLowerCase()
+  const hostname = url.hostname.replace(/^\[|\]$/g, '').toLowerCase()
   if (hostname === 'localhost' || hostname.endsWith('.localhost') || hostname.endsWith('.local')) {
     throw new OpenAIRequestError('Attachment URL cannot target a private host', 400, 'invalid_request_error')
   }
-  const addresses = await lookup(hostname, { all: true })
+  const addresses = isIP(hostname) === 0
+    ? await awaitWithSignal(lookup(hostname, { all: true, verbatim: true }), signal)
+    : [{ address: hostname, family: isIP(hostname) }]
   if (addresses.length === 0 || addresses.some(result => isPrivateIp(result.address))) {
     throw new OpenAIRequestError('Attachment URL cannot target a private address', 400, 'invalid_request_error')
   }
-  return url
+  return { url, hostname, address: addresses[0]!.address }
 }
 
-async function responseBytes(response: Response): Promise<Buffer> {
-  const declared = Number(response.headers.get('content-length'))
+async function responseBytes(response: IncomingMessage): Promise<Buffer> {
+  const declared = Number(response.headers['content-length'])
   if (Number.isFinite(declared) && declared > MAX_ATTACHMENT_BYTES) {
+    response.destroy()
     throw new OpenAIRequestError('Attachment exceeds 20 MiB', 413, 'invalid_request_error')
   }
-  if (response.body === null) return Buffer.alloc(0)
   const chunks: Buffer[] = []
   let size = 0
-  const reader = response.body.getReader()
-  try {
-    while (true) {
-      const part = await reader.read()
-      if (part.done) break
-      size += part.value.byteLength
-      if (size > MAX_ATTACHMENT_BYTES) throw new OpenAIRequestError('Attachment exceeds 20 MiB', 413, 'invalid_request_error')
-      chunks.push(Buffer.from(part.value))
+  for await (const part of response) {
+    const chunk = Buffer.isBuffer(part) ? part : Buffer.from(part)
+    size += chunk.byteLength
+    if (size > MAX_ATTACHMENT_BYTES) {
+      response.destroy()
+      throw new OpenAIRequestError('Attachment exceeds 20 MiB', 413, 'invalid_request_error')
     }
-  } catch (error) {
-    await reader.cancel().catch(() => {})
-    throw error
+    chunks.push(chunk)
   }
   return Buffer.concat(chunks)
+}
+
+async function downloadAttachment(target: PublicHttpsTarget, signal: AbortSignal): Promise<AttachmentHttpResponse> {
+  return await new Promise<AttachmentHttpResponse>((resolve, reject) => {
+    const request = httpsRequest({
+      protocol: 'https:',
+      hostname: target.address,
+      port: target.url.port === '' ? 443 : Number(target.url.port),
+      method: 'GET',
+      path: `${target.url.pathname}${target.url.search}`,
+      headers: { accept: '*/*', host: target.url.host },
+      ...(isIP(target.hostname) === 0 ? { servername: target.hostname } : {}),
+      signal,
+    }, response => {
+      const status = response.statusCode ?? 0
+      const location = Array.isArray(response.headers.location)
+        ? response.headers.location[0]
+        : response.headers.location
+      const contentType = Array.isArray(response.headers['content-type'])
+        ? response.headers['content-type'][0]
+        : response.headers['content-type']
+      if ([301, 302, 303, 307, 308].includes(status) || status < 200 || status >= 300) {
+        response.destroy()
+        resolve({ status, location, mimeType: contentType?.split(';', 1)[0]?.trim() })
+        return
+      }
+      void responseBytes(response).then(
+        bytes => resolve({ status, location, mimeType: contentType?.split(';', 1)[0]?.trim(), bytes }),
+        reject,
+      )
+    })
+    request.once('error', reject)
+    request.end()
+  })
 }
 
 async function loadAttachment(input: GatewayAttachmentInput, signal: AbortSignal): Promise<{ bytes: Buffer; mimeType: string }> {
@@ -493,21 +599,24 @@ async function loadAttachment(input: GatewayAttachmentInput, signal: AbortSignal
     return { bytes, mimeType: input.mimeType ?? (input.image ? 'image/png' : 'text/plain') }
   }
   if (input.url === undefined) throw new OpenAIRequestError(`Attachment ${input.name} has no data`, 400, 'invalid_request_error')
-  let url = await assertPublicHttps(input.url)
+  let target = await publicHttpsTarget(input.url, signal)
   for (let redirect = 0; redirect <= 3; redirect += 1) {
-    const response = await fetch(url, { redirect: 'manual', signal, headers: { accept: '*/*' } })
+    const response = await downloadAttachment(target, signal)
     if ([301, 302, 303, 307, 308].includes(response.status)) {
-      const location = response.headers.get('location')
-      if (location === null || redirect === 3) throw new OpenAIRequestError('Attachment redirected too many times', 400, 'invalid_request_error')
-      url = await assertPublicHttps(new URL(location, url).href)
+      if (response.location === undefined || redirect === 3) {
+        throw new OpenAIRequestError('Attachment redirected too many times', 400, 'invalid_request_error')
+      }
+      target = await publicHttpsTarget(new URL(response.location, target.url).href, signal)
       continue
     }
-    if (!response.ok) throw new OpenAIRequestError(`Attachment download failed with HTTP ${response.status}`, 422, 'invalid_request_error')
-    const mimeType = response.headers.get('content-type')?.split(';', 1)[0]?.trim() || input.mimeType || 'application/octet-stream'
+    if (response.status < 200 || response.status >= 300) {
+      throw new OpenAIRequestError(`Attachment download failed with HTTP ${response.status}`, 422, 'invalid_request_error')
+    }
+    const mimeType = response.mimeType || input.mimeType || 'application/octet-stream'
     if (input.image && !mimeType.startsWith('image/')) {
       throw new OpenAIRequestError('Image attachment did not return an image content type', 422, 'invalid_request_error')
     }
-    return { bytes: await responseBytes(response), mimeType }
+    return { bytes: response.bytes ?? Buffer.alloc(0), mimeType }
   }
   throw new OpenAIRequestError('Attachment download failed', 422, 'invalid_request_error')
 }
@@ -550,6 +659,8 @@ export class OpenAIGateway {
   public async initialize(): Promise<void> {
     this.unsubscribeAuth = this.options.upstream.subscribeAuthStatus(status => {
       if (status.state !== 'signed-in') {
+        this.modelCache = undefined
+        this.modelError = undefined
         for (const controller of this.activeControllers) controller.abort()
       } else {
         void this.cleanupOrphanConversations()
@@ -699,8 +810,17 @@ export class OpenAIGateway {
     if (!force && this.modelCache !== undefined && Date.now() - this.modelCache.fetchedAt < MODEL_CACHE_MS) {
       return this.modelCache.models
     }
+    const scope = abortScope(
+      signal,
+      this.options.modelDiscoveryTimeoutMs ?? MODEL_DISCOVERY_TIMEOUT_MS,
+      'DeepSeek model discovery timed out',
+    )
     try {
-      const models = buildModelCatalog(await this.options.upstream.discoverModels(signal))
+      const models = buildModelCatalog(await this.options.upstream.discoverModels(scope.controller.signal))
+      if (this.options.upstream.getAuthStatus().state !== 'signed-in') {
+        this.modelCache = undefined
+        throw new DeepSeekAuthError('DeepSeek authentication changed during model discovery')
+      }
       if (!models.some(model => model.id === 'deepseek-chat')) {
         throw new DeepSeekProtocolError('DeepSeek did not return an enabled default model')
       }
@@ -709,10 +829,15 @@ export class OpenAIGateway {
       this.publish()
       return models
     } catch (error) {
-      this.modelError = error instanceof Error ? error.message : String(error)
+      const failure = scope.controller.signal.aborted
+        ? scope.controller.signal.reason ?? error
+        : error
+      this.modelError = failure instanceof Error ? failure.message : String(failure)
       this.publish()
       if (!force && this.modelCache !== undefined) return this.modelCache.models
-      throw error
+      throw failure
+    } finally {
+      scope.dispose()
     }
   }
 
@@ -751,13 +876,17 @@ export class OpenAIGateway {
       onReasoning?: (delta: string) => void
     },
   ): Promise<GatewayExecutionResult> {
-    const release = await this.queue.acquire(signal)
-    const controller = new AbortController()
-    const abort = (): void => controller.abort(signal.reason)
-    signal.addEventListener('abort', abort, { once: true })
+    const scope = abortScope(
+      signal,
+      this.options.executionTimeoutMs ?? EXECUTION_TIMEOUT_MS,
+      'DeepSeek request timed out',
+    )
+    const controller = scope.controller
     this.activeControllers.add(controller)
+    let release: (() => void) | undefined
     let conversationId: string | undefined
     try {
+      release = await this.queue.acquire(controller.signal)
       controller.signal.throwIfAborted()
       conversationId = await this.options.upstream.createConversation(controller.signal)
       this.store.addConversation(conversationId)
@@ -782,65 +911,102 @@ export class OpenAIGateway {
       }
 
       const sieve = new ToolMarkupSieve(request.tools.length > 0)
-      const limiter = new TextLimiter(request.stop, request.maxOutputTokens)
+      const tokenLimiter = new TextLimiter([], request.maxOutputTokens)
+      const stopLimiter = new TextLimiter(request.stop)
       let reasoning = ''
-      await this.options.upstream.complete(
-        conversationId,
-        request.prompt,
-        { thinkingEnabled: model.thinkingEnabled, searchEnabled: model.searchEnabled },
-        model.modelType,
-        refFileIds,
-        controller.signal,
-        event => {
-          if (event.type === 'reasoning') {
-            reasoning += event.delta
-            callbacks.onReasoning?.(event.delta)
-          } else if (event.type === 'content') {
-            const safe = sieve.push(event.delta)
-            if (request.structuredSchema === undefined) {
-              const visible = limiter.push(safe)
-              if (visible !== '') callbacks.onContent?.(visible)
-            }
-          }
-        },
-      )
-      const finished = sieve.finish()
-      const parsed = parseToolCalls(finished.fullText, request.tools, request.parallelToolCalls)
-      if (request.structuredSchema !== undefined) {
-        validateStructuredOutput(request.structuredSchema, parsed.text)
-        const visible = limiter.push(parsed.text)
-        if (visible !== '') callbacks.onContent?.(visible)
-      } else {
-        const visible = limiter.push(finished.delta)
-        if (visible !== '') callbacks.onContent?.(visible)
+      let visibleText = ''
+      let outputBoundary: GatewayOutputBoundaryError | undefined
+      const acceptContent = (delta: string): void => {
+        if (delta === '') return
+        visibleText += delta
+        if (request.structuredSchema === undefined) callbacks.onContent?.(delta)
       }
-      const finalVisible = limiter.finish()
-      if (finalVisible !== '') callbacks.onContent?.(finalVisible)
-      if (request.toolChoice === 'required' && parsed.calls.length === 0) {
+      const stopGeneration = (message: string): void => {
+        if (outputBoundary !== undefined) return
+        outputBoundary = new GatewayOutputBoundaryError(message)
+        controller.abort(outputBoundary)
+      }
+      try {
+        await this.options.upstream.complete(
+          conversationId,
+          request.prompt,
+          { thinkingEnabled: model.thinkingEnabled, searchEnabled: model.searchEnabled },
+          model.modelType,
+          refFileIds,
+          controller.signal,
+          event => {
+            if (outputBoundary !== undefined) return
+            if (event.type === 'reasoning') {
+              const accepted = tokenLimiter.push(event.delta)
+              reasoning += accepted
+              if (accepted !== '') callbacks.onReasoning?.(accepted)
+              if (tokenLimiter.boundaryReached) stopGeneration('Maximum output tokens reached')
+            } else if (event.type === 'content') {
+              const accepted = tokenLimiter.push(event.delta)
+              const stopped = stopLimiter.push(accepted)
+              const safe = sieve.push(stopped)
+              acceptContent(safe)
+              if (tokenLimiter.boundaryReached) stopGeneration('Maximum output tokens reached')
+              else if (stopLimiter.boundaryReached) stopGeneration('Stop sequence reached')
+            }
+          },
+        )
+        if (controller.signal.aborted && outputBoundary === undefined) {
+          throw controller.signal.reason ?? new DOMException('Aborted', 'AbortError')
+        }
+      } catch (error) {
+        if (outputBoundary === undefined) {
+          if (controller.signal.aborted) throw controller.signal.reason ?? error
+          throw error
+        }
+      }
+      const stoppedTail = stopLimiter.finish()
+      if (stoppedTail !== '') {
+        const safe = sieve.push(stoppedTail)
+        acceptContent(safe)
+      }
+      const finished = sieve.finish()
+      acceptContent(finished.delta)
+      const parsed = outputBoundary === undefined
+        ? parseToolCalls(finished.fullText, request.tools, request.parallelToolCalls)
+        : { text: visibleText, calls: [] }
+      if (request.structuredSchema !== undefined) {
+        if (outputBoundary === undefined && parsed.calls.length === 0) {
+          validateStructuredOutput(request.structuredSchema, parsed.text)
+        }
+        if (outputBoundary === undefined) visibleText = parsed.text
+        if (visibleText !== '') callbacks.onContent?.(visibleText)
+      }
+      if (outputBoundary === undefined && request.toolChoice === 'required' && parsed.calls.length === 0) {
         throw new OpenAIRequestError('model did not produce the required tool call', 502, 'server_error')
       }
-      if (typeof request.toolChoice === 'object'
+      if (outputBoundary === undefined && typeof request.toolChoice === 'object'
         && (parsed.calls.length !== 1 || parsed.calls[0]?.name !== request.toolChoice.name)) {
         throw new OpenAIRequestError(`model did not call the required tool ${request.toolChoice.name}`, 502, 'server_error')
       }
       if (request.toolChoice === 'none' && parsed.calls.length > 0) {
         throw new OpenAIRequestError('model produced a tool call while tool_choice=none', 502, 'server_error')
       }
-      const text = limiter.text
+      const text = visibleText
       const outputTokens = estimateTokens(`${reasoning}${text}${parsed.calls.map(call => call.argumentsJson).join('')}`)
       return {
         text,
         reasoning,
         toolCalls: parsed.calls,
-        finishReason: parsed.calls.length > 0 ? 'tool_calls' : limiter.finishReason,
+        finishReason: tokenLimiter.finishReason === 'length'
+          ? 'length'
+          : parsed.calls.length > 0 ? 'tool_calls' : 'stop',
         inputTokens: estimateTokens(request.prompt),
         outputTokens,
       }
     } finally {
-      this.activeControllers.delete(controller)
-      signal.removeEventListener('abort', abort)
-      if (conversationId !== undefined) await this.cleanupConversation(conversationId)
-      release()
+      try {
+        if (conversationId !== undefined) await this.cleanupConversation(conversationId)
+      } finally {
+        release?.()
+        this.activeControllers.delete(controller)
+        scope.dispose()
+      }
     }
   }
 
@@ -920,7 +1086,7 @@ export class OpenAIGateway {
 
   private async handleChat(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const body = await readJson(request)
-    const bodyObject = body as Record<string, unknown>
+    const bodyObject = requestBodyObject(body)
     const model = await this.model(typeof bodyObject.model === 'string' ? bodyObject.model : '')
     const normalized = normalizeChatRequest(body, model)
     const id = `chatcmpl_${randomUUID().replace(/-/g, '')}`
@@ -1003,18 +1169,37 @@ export class OpenAIGateway {
 
   private async handleResponses(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const body = await readJson(request)
-    const bodyObject = body as Record<string, unknown>
+    const bodyObject = requestBodyObject(body)
     const model = await this.model(typeof bodyObject.model === 'string' ? bodyObject.model : '')
     let previousTranscript: Array<Record<string, unknown>> = []
     if (bodyObject.previous_response_id !== undefined) {
       const previousId = nonEmptyBodyString(bodyObject.previous_response_id, 'previous_response_id')
+      const activePrevious = this.activeResponses.get(previousId)
+      if (activePrevious !== undefined) await activePrevious.finished
       const previous = this.store.getResponse(previousId)
       if (previous === undefined) {
         throw new OpenAIRequestError(`Response ${previousId} was not found`, 404, 'invalid_request_error', 'previous_response_id')
       }
-      previousTranscript = Array.isArray(previous.record._transcript)
-        ? previous.record._transcript as Array<Record<string, unknown>>
-        : []
+      const previousStatus = previous.record.status
+      if (previousStatus !== 'completed' && previousStatus !== 'incomplete') {
+        throw new OpenAIRequestError(
+          `Response ${previousId} cannot be continued because its status is ${String(previousStatus)}`,
+          409,
+          'invalid_request_error',
+          'previous_response_id',
+          'previous_response_not_ready',
+        )
+      }
+      if (!Array.isArray(previous.record._transcript)) {
+        throw new OpenAIRequestError(
+          `Response ${previousId} does not contain continuation history`,
+          409,
+          'invalid_request_error',
+          'previous_response_id',
+          'previous_response_not_ready',
+        )
+      }
+      previousTranscript = previous.record._transcript as Array<Record<string, unknown>>
     }
     const normalized = normalizeResponsesRequest(body, model, previousTranscript)
     const responseId = `resp_${randomUUID().replace(/-/g, '')}`
@@ -1026,7 +1211,10 @@ export class OpenAIGateway {
       this.store.saveResponse(queued)
       const finished = this.runResponse(responseId, createdAt, normalized, model, controller, undefined)
       this.activeResponses.set(responseId, { controller, finished })
-      void finished.finally(() => { this.activeResponses.delete(responseId) })
+      void finished.then(
+        () => { this.activeResponses.delete(responseId) },
+        () => { this.activeResponses.delete(responseId) },
+      )
       sendJson(response, 200, publicResponseRecord(initial))
       return
     }
@@ -1048,7 +1236,10 @@ export class OpenAIGateway {
     try {
       const stored = await finished
       if (!normalized.stream) {
-        const status = stored.record.status === 'failed' ? openAIError(new Error(String((stored.record.error as { message?: string })?.message))).status : 200
+        const savedStatus = stored.record._http_status
+        const status = stored.record.status === 'failed' || stored.record.status === 'cancelled'
+          ? typeof savedStatus === 'number' && savedStatus >= 400 && savedStatus < 600 ? savedStatus : 500
+          : 200
         sendJson(response, status, publicResponseRecord(stored.record))
       }
     } finally {
@@ -1171,9 +1362,10 @@ export class OpenAIGateway {
         response: publicResponseRecord(record),
       })
     } catch (error) {
-      record = failedResponse(record, error, controller.signal.aborted)
+      const cancelled = isExplicitCancellation(controller.signal, error)
+      record = failedResponse(record, error, cancelled)
       collector.emit({
-        type: controller.signal.aborted ? 'response.incomplete' : 'response.failed',
+        type: cancelled ? 'response.incomplete' : 'response.failed',
         response: publicResponseRecord(record),
       })
     } finally {
@@ -1186,7 +1378,7 @@ export class OpenAIGateway {
 
   private async handleInputTokens(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const body = await readJson(request)
-    const candidate = body as Record<string, unknown>
+    const candidate = requestBodyObject(body)
     let value: unknown = candidate.input
     if (value === undefined && typeof candidate.response_id === 'string') {
       const stored = this.store.getResponse(candidate.response_id)
@@ -1200,7 +1392,7 @@ export class OpenAIGateway {
 
   private async handleCompact(request: IncomingMessage, response: ServerResponse, pathId?: string): Promise<void> {
     const body = await readJson(request)
-    const candidate = body as Record<string, unknown>
+    const candidate = requestBodyObject(body)
     const sourceId = pathId ?? (typeof candidate.response_id === 'string'
       ? candidate.response_id
       : typeof candidate.previous_response_id === 'string' ? candidate.previous_response_id : undefined)
