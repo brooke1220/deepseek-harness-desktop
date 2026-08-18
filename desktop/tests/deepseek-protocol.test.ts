@@ -59,6 +59,11 @@ const POW_CHALLENGE: DeepSeekPowChallenge = {
   targetPath: '/api/v0/chat/completion',
 }
 
+const EDIT_POW_CHALLENGE: DeepSeekPowChallenge = {
+  ...POW_CHALLENGE,
+  targetPath: '/api/v0/chat/edit_message',
+}
+
 function powChallengeResponse(challenge: DeepSeekPowChallenge = POW_CHALLENGE): Response {
   return jsonResponse({
     code: 0,
@@ -79,12 +84,15 @@ function powChallengeResponse(challenge: DeepSeekPowChallenge = POW_CHALLENGE): 
   })
 }
 
-function adapter(session: FakeSession): DeepSeekWebAdapter {
+function adapter(
+  session: FakeSession,
+  expectedChallenge: DeepSeekPowChallenge = POW_CHALLENGE,
+): DeepSeekWebAdapter {
   return new DeepSeekWebAdapter(session as unknown as Session, () => ({
     authorization: 'Bearer [fixture-redacted]',
     'x-client-version': 'fixture-version',
   }), async challenge => {
-    assert.deepEqual(challenge, POW_CHALLENGE)
+    assert.deepEqual(challenge, expectedChallenge)
     return 107544
   })
 }
@@ -118,10 +126,10 @@ test('completion decoder preserves patch state across modern DeepSeek frames', (
   const decoder = new CompletionDecoder()
   const frames = [
     { event: 'ready', data: '{"request_message_id":1,"response_message_id":2}' },
-    { data: '{"v":{"response":{"status":"WIP","fragments":[{"type":"THINK","content":""}]}}}' },
+    { data: '{"v":{"response":{"status":"WIP","fragments":[{"type":"THINK","content":"","elapsed_secs":null}]}}}' },
     { data: '{"p":"response/fragments/-1/content","o":"APPEND","v":"rea"}' },
     { data: '{"v":"son"}' },
-    { data: '{"p":"response/fragments/-1/elapsed_secs","o":"SET","v":1.6}' },
+    { data: '{"p":"response/fragments/-1/elapsed_secs","o":"SET","v":"1.6"}' },
     { data: '{"p":"response/fragments","o":"APPEND","v":[{"type":"RESPONSE","content":""}]}' },
     { data: '{"p":"response/fragments/-1/content","o":"APPEND","v":"answer"}' },
     { data: '{"p":"response","o":"BATCH","v":[{"p":"accumulated_token_usage","v":10},{"p":"quasi_status","v":"FINISHED"}]}' },
@@ -176,6 +184,12 @@ test('completion frames reject invalid JSON and unknown protocol events', () => 
     () => decodeCompletionFrame('{"p":"response/status","o":"SET","v":"NEW_STATUS"}'),
     /unsupported completion status/,
   )
+
+  const decoder = new CompletionDecoder()
+  decoder.push({ data: '{"v":{"response":{"fragments":[{"type":"THINK","content":""}]}}}' })
+  assert.deepEqual(decoder.push({
+    data: '{"p":"response/fragments/-1/elapsed_secs","o":"SET","v":{"seconds":1}}',
+  }), [])
 })
 
 test('adapter maps auth, paginated conversations, history, creation, rename, and deletion', async () => {
@@ -331,6 +345,48 @@ test('adapter parses stateful fragment patches from the modern completion stream
     { type: 'done' },
   ])
   assert.equal(JSON.parse(String(session.calls[1]?.init.body)).model_type, 'default')
+})
+
+test('adapter edits an existing user message through the official streaming endpoint', async () => {
+  const session = new FakeSession()
+  session.responses.push(
+    powChallengeResponse(EDIT_POW_CHALLENGE),
+    streamResponse([
+      'data: {"p":"response/content","o":"APPEND","v":"replacement"}\n\n',
+      'data: {"p":"response/status","o":"SET","v":"FINISHED"}\n\n',
+    ]),
+  )
+  const events: unknown[] = []
+
+  await adapter(session, EDIT_POW_CHALLENGE).editMessage(
+    'session_1',
+    1001,
+    'Edited question',
+    { thinkingEnabled: true, searchEnabled: false },
+    new AbortController().signal,
+    event => events.push(event),
+  )
+
+  assert.deepEqual(JSON.parse(String(session.calls[0]?.init.body)), {
+    target_path: '/api/v0/chat/edit_message',
+  })
+  assert.match(session.calls[1]?.url ?? '', /\/chat\/edit_message$/)
+  assert.deepEqual(JSON.parse(String(session.calls[1]?.init.body)), {
+    chat_session_id: 'session_1',
+    message_id: 1001,
+    prompt: 'Edited question',
+    search_enabled: false,
+    thinking_enabled: true,
+  })
+  assert.deepEqual(events, [
+    { type: 'content', delta: 'replacement' },
+    { type: 'done' },
+  ])
+  const headers = session.calls[1]?.init.headers as Record<string, string>
+  assert.equal(
+    JSON.parse(Buffer.from(headers['x-ds-pow-response'] ?? '', 'base64').toString('utf8')).target_path,
+    '/api/v0/chat/edit_message',
+  )
 })
 
 test('adapter rejects an unsupported PoW challenge before completion', async () => {

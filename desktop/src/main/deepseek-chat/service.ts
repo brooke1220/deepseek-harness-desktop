@@ -17,6 +17,7 @@ import type {
   DesktopChatEvent,
   DesktopChatRuntimeState,
   DesktopChatUiState,
+  EditMessageRequest,
   SendMessageReceipt,
   SendMessageRequest,
 } from '../../shared/deepseek-chat'
@@ -55,6 +56,7 @@ interface DeepSeekChatServiceOptions {
 interface RetryRecord {
   conversationId: string
   parentMessageId: WireMessageId | null
+  editMessageId?: WireMessageId | undefined
   prompt: string
   options: ChatOptions
 }
@@ -108,6 +110,14 @@ function parseUiState(value: unknown): DesktopChatUiState {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+function wireMessageId(value: string): WireMessageId {
+  if (/^(?:0|[1-9]\d*)$/.test(value)) {
+    const parsed = Number(value)
+    if (Number.isSafeInteger(parsed)) return parsed
+  }
+  return value
 }
 
 export class DeepSeekChatService {
@@ -236,6 +246,22 @@ export class DeepSeekChatService {
     return this.startGeneration({
       conversationId,
       parentMessageId,
+      prompt: request.prompt,
+      options: { ...request.options },
+    })
+  }
+
+  public async editMessage(request: EditMessageRequest): Promise<SendMessageReceipt> {
+    await this.requireSignedIn()
+    const fetched = await this.runRequest(() => this.adapter.getConversation(request.conversationId))
+    const messageIndex = fetched.detail.messages.findIndex(message => message.id === request.messageId)
+    const edited = fetched.detail.messages[messageIndex]
+    if (edited?.role !== 'user') throw new Error('只能编辑用户消息')
+    const previous = fetched.detail.messages[messageIndex - 1]
+    return this.startGeneration({
+      conversationId: request.conversationId,
+      parentMessageId: previous === undefined ? null : wireMessageId(previous.id),
+      editMessageId: wireMessageId(edited.id),
       prompt: request.prompt,
       options: { ...request.options },
     })
@@ -531,14 +557,25 @@ export class DeepSeekChatService {
     }
 
     try {
-      await this.adapter.complete(
-        retry.conversationId,
-        retry.parentMessageId,
-        retry.prompt,
-        retry.options,
-        signal,
-        onDelta,
-      )
+      if (retry.editMessageId === undefined) {
+        await this.adapter.complete(
+          retry.conversationId,
+          retry.parentMessageId,
+          retry.prompt,
+          retry.options,
+          signal,
+          onDelta,
+        )
+      } else {
+        await this.adapter.editMessage(
+          retry.conversationId,
+          retry.editMessageId,
+          retry.prompt,
+          retry.options,
+          signal,
+          onDelta,
+        )
+      }
       if (!done) throw new DeepSeekStreamError('DeepSeek 回复流缺少结束标记，请重试')
       this.options.publish({ type: 'conversations-changed' })
     } catch (error) {
@@ -612,6 +649,7 @@ export type DeepSeekChatServiceApi = Pick<DeepSeekChatService,
   | 'getConversation'
   | 'createConversation'
   | 'sendMessage'
+  | 'editMessage'
   | 'stopGeneration'
   | 'retryMessage'
   | 'renameConversation'

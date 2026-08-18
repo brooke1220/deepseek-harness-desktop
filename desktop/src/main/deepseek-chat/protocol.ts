@@ -11,7 +11,7 @@ import type {
 export const DEEPSEEK_CHAT_ORIGIN = 'https://chat.deepseek.com'
 export const DEEPSEEK_SIGN_IN_URL = `${DEEPSEEK_CHAT_ORIGIN}/sign_in`
 export const DEEPSEEK_API_BASE = `${DEEPSEEK_CHAT_ORIGIN}/api/v0`
-export const DEEPSEEK_PROTOCOL_REVISION = 'web-v0-2026-08-17.10'
+export const DEEPSEEK_PROTOCOL_REVISION = 'web-v0-2026-08-18.12'
 
 export class DeepSeekAuthError extends Error {}
 export class DeepSeekRateLimitError extends Error {}
@@ -46,7 +46,7 @@ export interface DeepSeekPowChallenge {
   signature: string
   difficulty: number
   expireAt: number
-  targetPath: '/api/v0/chat/completion'
+  targetPath: '/api/v0/chat/completion' | '/api/v0/chat/edit_message'
 }
 
 export type SolveDeepSeekPow = (
@@ -108,6 +108,16 @@ function number(value: unknown, label: string): number {
   return value
 }
 
+function optionalDurationSeconds(value: unknown): number | undefined {
+  if (value === null || value === undefined) return undefined
+  const seconds = typeof value === 'string' && value.trim() !== ''
+    ? Number(value)
+    : value
+  return typeof seconds === 'number' && Number.isFinite(seconds) && seconds >= 0
+    ? seconds
+    : undefined
+}
+
 function envelope(value: unknown): ApiEnvelope {
   const candidate = record(value, 'response')
   const code = number(candidate.code, 'response.code')
@@ -125,7 +135,10 @@ function bizData(value: unknown): Record<string, unknown> {
   return record(record(parsed.data, 'response.data').biz_data, 'response.data.biz_data')
 }
 
-function powChallenge(value: unknown): DeepSeekPowChallenge {
+function powChallenge(
+  value: unknown,
+  expectedTargetPath: DeepSeekPowChallenge['targetPath'],
+): DeepSeekPowChallenge {
   const candidate = record(value, 'pow challenge')
   const algorithm = string(candidate.algorithm, 'pow challenge.algorithm')
   if (algorithm !== 'DeepSeekHashV1') {
@@ -146,7 +159,7 @@ function powChallenge(value: unknown): DeepSeekPowChallenge {
       `pow challenge.expire_at is invalid (${DEEPSEEK_PROTOCOL_REVISION})`,
     )
   }
-  if (targetPath !== '/api/v0/chat/completion') {
+  if (targetPath !== expectedTargetPath) {
     throw new DeepSeekProtocolError(
       `unsupported PoW target ${JSON.stringify(targetPath)} (${DEEPSEEK_PROTOCOL_REVISION})`,
     )
@@ -158,7 +171,7 @@ function powChallenge(value: unknown): DeepSeekPowChallenge {
     signature: string(candidate.signature, 'pow challenge.signature'),
     difficulty,
     expireAt,
-    targetPath,
+    targetPath: expectedTargetPath,
   }
 }
 
@@ -237,12 +250,8 @@ function messageFragments(
     }
     if (type === 'THINK' && role === 'assistant') {
       reasoning.push(text)
-      if (fragment.elapsed_secs !== undefined) {
-        reasoningDurationSeconds = number(
-          fragment.elapsed_secs,
-          `message[${index}].fragments[${fragmentIndex}].elapsed_secs`,
-        )
-      }
+      const duration = optionalDurationSeconds(fragment.elapsed_secs)
+      if (duration !== undefined) reasoningDurationSeconds = duration
       return
     }
     throw new DeepSeekProtocolError(
@@ -525,8 +534,9 @@ export class CompletionDecoder {
         : string(fragment.content, 'completion fragment.content')
       this.fragments.push({ type, content })
       if (content !== '') events.push(...this.fragmentContent(type, content))
-      if (type === 'THINK' && fragment.elapsed_secs !== undefined) {
-        events.push(this.reasoningDuration(fragment.elapsed_secs))
+      if (type === 'THINK') {
+        const duration = this.reasoningDuration(fragment.elapsed_secs)
+        if (duration !== undefined) events.push(duration)
       }
       if (fragment.results !== undefined) events.push(...this.sources(fragment.results))
       if (fragment.result !== undefined) events.push(...this.sources([fragment.result]))
@@ -563,7 +573,8 @@ export class CompletionDecoder {
       return []
     }
     if (field === 'elapsed_secs' && fragment.type === 'THINK') {
-      return [this.reasoningDuration(value)]
+      const duration = this.reasoningDuration(value)
+      return duration === undefined ? [] : [duration]
     }
     if (field === 'results') return this.sources(value)
     if (field === 'result') return this.sources([value])
@@ -578,14 +589,11 @@ export class CompletionDecoder {
     return []
   }
 
-  private reasoningDuration(value: unknown): Extract<CompletionDelta, { type: 'reasoning-duration' }> {
-    const seconds = number(value, 'completion reasoning duration')
-    if (seconds < 0) {
-      throw new DeepSeekProtocolError(
-        `completion reasoning duration is negative (${DEEPSEEK_PROTOCOL_REVISION})`,
-      )
-    }
-    return { type: 'reasoning-duration', seconds }
+  private reasoningDuration(
+    value: unknown,
+  ): Extract<CompletionDelta, { type: 'reasoning-duration' }> | undefined {
+    const seconds = optionalDurationSeconds(value)
+    return seconds === undefined ? undefined : { type: 'reasoning-duration', seconds }
   }
 
   private sources(value: unknown): CompletionDelta[] {
@@ -706,26 +714,55 @@ export class DeepSeekWebAdapter {
     signal: AbortSignal,
     onDelta: (event: CompletionDelta) => void,
   ): Promise<void> {
+    await this.streamCompletion('/chat/completion', {
+      chat_session_id: conversationId,
+      parent_message_id: parentMessageId,
+      model_type: parentMessageId === null ? 'default' : null,
+      prompt,
+      ref_file_ids: [],
+      thinking_enabled: options.thinkingEnabled,
+      search_enabled: options.searchEnabled,
+      action: null,
+      preempt: false,
+    }, signal, onDelta)
+  }
+
+  public async editMessage(
+    conversationId: string,
+    messageId: WireMessageId,
+    prompt: string,
+    options: ChatOptions,
+    signal: AbortSignal,
+    onDelta: (event: CompletionDelta) => void,
+  ): Promise<void> {
+    await this.streamCompletion('/chat/edit_message', {
+      chat_session_id: conversationId,
+      message_id: messageId,
+      prompt,
+      search_enabled: options.searchEnabled,
+      thinking_enabled: options.thinkingEnabled,
+    }, signal, onDelta)
+  }
+
+  private async streamCompletion(
+    path: '/chat/completion' | '/chat/edit_message',
+    body: Readonly<Record<string, unknown>>,
+    signal: AbortSignal,
+    onDelta: (event: CompletionDelta) => void,
+  ): Promise<void> {
+    const targetPath: DeepSeekPowChallenge['targetPath'] = path === '/chat/edit_message'
+      ? '/api/v0/chat/edit_message'
+      : '/api/v0/chat/completion'
     const challengeData = bizData(await this.json('/chat/create_pow_challenge', {
       method: 'POST',
-      body: JSON.stringify({ target_path: '/api/v0/chat/completion' }),
+      body: JSON.stringify({ target_path: targetPath }),
       signal,
     }))
-    const challenge = powChallenge(challengeData.challenge)
+    const challenge = powChallenge(challengeData.challenge, targetPath)
     const answer = await this.solvePow(challenge, signal)
-    const response = await this.request('/chat/completion', {
+    const response = await this.request(path, {
       method: 'POST',
-      body: JSON.stringify({
-        chat_session_id: conversationId,
-        parent_message_id: parentMessageId,
-        model_type: parentMessageId === null ? 'default' : null,
-        prompt,
-        ref_file_ids: [],
-        thinking_enabled: options.thinkingEnabled,
-        search_enabled: options.searchEnabled,
-        action: null,
-        preempt: false,
-      }),
+      body: JSON.stringify(body),
       headers: { 'x-ds-pow-response': powHeader(challenge, answer) },
       signal,
     }, 'text/event-stream')

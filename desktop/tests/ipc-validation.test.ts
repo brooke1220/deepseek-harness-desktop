@@ -4,6 +4,7 @@ import test from 'node:test'
 import {
   assertHarnessOrigin,
   validateCursor,
+  validateEditMessageRequest,
   validateId,
   validateOptions,
   validateSendRequest,
@@ -51,6 +52,17 @@ test('IPC validates text length, options, and UI mode', () => {
   assert.deepEqual(validateOptions({ thinkingEnabled: false, searchEnabled: true }), {
     thinkingEnabled: false,
     searchEnabled: true,
+  })
+  assert.deepEqual(validateEditMessageRequest({
+    conversationId: 'session_1',
+    messageId: '1001',
+    prompt: '  edited prompt  ',
+    options: { thinkingEnabled: true, searchEnabled: true },
+  }), {
+    conversationId: 'session_1',
+    messageId: '1001',
+    prompt: 'edited prompt',
+    options: { thinkingEnabled: true, searchEnabled: true },
   })
   assert.throws(() => validateOptions({ thinkingEnabled: 'yes', searchEnabled: false }), /选项/)
   assert.equal(validateTitle('  Fixture title  '), 'Fixture title')

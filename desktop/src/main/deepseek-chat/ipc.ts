@@ -4,6 +4,7 @@ import type { DeepSeekChatServiceApi } from './service'
 import {
   assertHarnessOrigin,
   validateCursor,
+  validateEditMessageRequest,
   validateId,
   validateSendRequest,
   validateTitle,
@@ -41,6 +42,9 @@ export function registerDeepSeekChatIpc(
   handle(DEEPSEEK_CHAT_IPC.createConversation, () => service.createConversation())
   handle(DEEPSEEK_CHAT_IPC.sendMessage, (_event, value: unknown) => (
     service.sendMessage(validateSendRequest(value))
+  ))
+  handle(DEEPSEEK_CHAT_IPC.editMessage, (_event, value: unknown) => (
+    service.editMessage(validateEditMessageRequest(value))
   ))
   handle(DEEPSEEK_CHAT_IPC.stopGeneration, (_event, value: unknown) => (
     service.stopGeneration(validateId(value, '请求 ID'))

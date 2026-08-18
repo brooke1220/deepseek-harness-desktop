@@ -8,6 +8,7 @@ import type {
   DesktopChatEvent,
   DesktopChatRuntimeState,
   DesktopChatUiState,
+  EditMessageRequest,
   SendMessageReceipt,
   SendMessageRequest,
 } from '../shared/deepseek-chat'
@@ -37,6 +38,9 @@ const chat: DeepSeekChatBridge = {
   ),
   sendMessage: (request: SendMessageRequest): Promise<SendMessageReceipt> => (
     ipcRenderer.invoke(DEEPSEEK_CHAT_IPC.sendMessage, request)
+  ),
+  editMessage: (request: EditMessageRequest): Promise<SendMessageReceipt> => (
+    ipcRenderer.invoke(DEEPSEEK_CHAT_IPC.editMessage, request)
   ),
   stopGeneration: (requestId: string): Promise<void> => (
     ipcRenderer.invoke(DEEPSEEK_CHAT_IPC.stopGeneration, requestId)

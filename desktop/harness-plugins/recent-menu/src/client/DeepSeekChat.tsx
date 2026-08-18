@@ -1,4 +1,5 @@
 import {
+  type ReactNode,
   type RefObject,
   useEffect,
   useLayoutEffect,
@@ -16,10 +17,16 @@ import {
   FishLogo,
   IconAgentPresetOutline16,
   IconBrowseOutline16,
+  IconCheckOutline16,
   IconChevronDownOutline14,
+  IconCopyOutline16,
+  IconDislikeFill16,
+  IconDislikeOutline16,
   IconEditOutline16,
   IconEllipsisOutline16,
   IconGlobeOutline14,
+  IconLikeFill16,
+  IconLikeOutline16,
   IconPaperclipOutline16,
   IconRefreshOutline16,
   IconSendOutline16,
@@ -30,6 +37,7 @@ import {
   Menu,
   Modal,
   Tooltip,
+  writeClipboard,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
@@ -54,6 +62,9 @@ const CONVERSATION_MODES = [
   { id: 'expert', label: '专家模式', available: false },
   { id: 'vision', label: '识图模式', available: false },
 ] as const satisfies readonly ConversationModeDefinition[]
+
+const DISLIKE_REASONS = ['有害/不安全', '虚假信息', '没有帮助', '其他'] as const
+type DislikeReason = typeof DISLIKE_REASONS[number]
 
 function conversationModeDefinition(mode: ConversationMode): ConversationModeDefinition {
   return CONVERSATION_MODES.find(candidate => candidate.id === mode) ?? CONVERSATION_MODES[0]
@@ -139,33 +150,276 @@ function Sources({ sources }: { sources: ChatSource[] }) {
   )
 }
 
-function MessageView({ message }: { message: ChatMessage }) {
-  if (message.role === 'user') {
-    return (
-      <article className={css.userRow}>
-        <div className={css.userBubble}>{message.content}</div>
-      </article>
-    )
+function useCopyAction(): { copied: boolean; copy: (content: string) => Promise<void> } {
+  const [copied, setCopied] = useState(false)
+  const resetTimer = useRef<ReturnType<typeof setTimeout> | undefined>()
+  useEffect(() => () => {
+    if (resetTimer.current !== undefined) clearTimeout(resetTimer.current)
+  }, [])
+  return {
+    copied,
+    copy: async content => {
+      if (!await writeClipboard(content)) return
+      setCopied(true)
+      if (resetTimer.current !== undefined) clearTimeout(resetTimer.current)
+      resetTimer.current = setTimeout(() => { setCopied(false) }, 1600)
+    },
   }
-  const streaming = message.status === 'streaming'
+}
+
+function ActionButton({
+  label,
+  pressed,
+  disabled = false,
+  onClick,
+  children,
+}: {
+  label: string
+  pressed?: boolean | undefined
+  disabled?: boolean | undefined
+  onClick: () => void
+  children: ReactNode
+}) {
   return (
-    <article className={css.assistantRow}>
-      <Reasoning message={message} />
-      {message.content !== '' && (
-        <MarkdownText
-          text={stripDeepSeekCitationMarkers(message.content)}
-          streaming={streaming}
-          codeLabels={{ copyLabel: '复制', copiedLabel: '已复制' }}
-        />
+    <Tooltip label={label} side="bottom" delayMs={400}>
+      <button
+        type="button"
+        className={css.messageActionButton}
+        aria-label={label}
+        aria-pressed={pressed}
+        aria-disabled={disabled || undefined}
+        onClick={disabled ? undefined : onClick}
+      >
+        {children}
+      </button>
+    </Tooltip>
+  )
+}
+
+function UserMessageView({
+  message,
+  controller,
+  actionsDisabled,
+}: {
+  message: ChatMessage
+  controller: DesktopChatController
+  actionsDisabled: boolean
+}) {
+  const { copied, copy } = useCopyAction()
+  const [editing, setEditing] = useState(false)
+  const [editValue, setEditValue] = useState(message.content)
+  const [editPending, setEditPending] = useState(false)
+
+  const submit = async (): Promise<void> => {
+    const normalized = editValue.trim()
+    if (normalized === '' || editPending) return
+    setEditPending(true)
+    try {
+      await controller.editMessage(message.id, normalized)
+      setEditing(false)
+    } catch {
+      setEditPending(false)
+    }
+  }
+
+  return (
+    <article className={css.userRow}>
+      {editing ? (
+        <div className={css.userEditor}>
+          <textarea
+            autoFocus
+            value={editValue}
+            disabled={editPending}
+            aria-label="编辑消息"
+            onChange={event => { setEditValue(event.target.value) }}
+            onKeyDown={event => {
+              if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return
+              event.preventDefault()
+              void submit()
+            }}
+          />
+          <div className={css.userEditorActions}>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={editPending}
+              onClick={() => { setEditing(false); setEditValue(message.content) }}
+            >
+              取消
+            </Button>
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={editPending || editValue.trim() === ''}
+              onClick={() => { void submit() }}
+            >
+              发送
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <>
+          <div className={css.userBubble}>{message.content}</div>
+          <div className={`${css.messageActions} ${css.userMessageActions}`}>
+            <ActionButton
+              label={copied ? '已复制' : '复制'}
+              disabled={actionsDisabled}
+              onClick={() => { void copy(message.content) }}
+            >
+              {copied ? <IconCheckOutline16 size={16} /> : <IconCopyOutline16 size={16} />}
+            </ActionButton>
+            <ActionButton
+              label="编辑"
+              disabled={actionsDisabled}
+              onClick={() => { setEditValue(message.content); setEditing(true) }}
+            >
+              <IconEditOutline16 size={16} />
+            </ActionButton>
+          </div>
+        </>
       )}
-      {streaming && message.content === '' && message.reasoning === undefined && (
-        <div className={css.typing} aria-label="正在生成"><i /><i /><i /></div>
-      )}
-      {message.sources !== undefined && message.sources.length > 0 && <Sources sources={message.sources} />}
-      {message.status === 'stopped' && <div className={css.messageStatus}>已停止生成</div>}
-      {message.status === 'error' && <div className={css.messageError}>{message.error ?? '生成失败'}</div>}
     </article>
   )
+}
+
+function AssistantMessageView({
+  message,
+  controller,
+  actionsDisabled,
+}: {
+  message: ChatMessage
+  controller: DesktopChatController
+  actionsDisabled: boolean
+}) {
+  const { copied, copy } = useCopyAction()
+  const [rating, setRating] = useState<'like' | 'dislike' | undefined>()
+  const [feedbackOpen, setFeedbackOpen] = useState(false)
+  const [feedbackReason, setFeedbackReason] = useState<DislikeReason | undefined>()
+  const [feedbackNote, setFeedbackNote] = useState('')
+  const streaming = message.status === 'streaming'
+  const content = stripDeepSeekCitationMarkers(message.content)
+  const closeFeedback = (): void => { setFeedbackOpen(false) }
+  const toggleDislike = (): void => {
+    if (rating === 'dislike') {
+      setRating(undefined)
+      return
+    }
+    setFeedbackOpen(true)
+  }
+  const submitFeedback = (): void => {
+    setRating('dislike')
+    setFeedbackOpen(false)
+  }
+  return (
+    <>
+      <article className={css.assistantRow}>
+        <Reasoning message={message} />
+        {message.content !== '' && (
+          <MarkdownText
+            text={content}
+            streaming={streaming}
+            codeLabels={{ copyLabel: '复制', copiedLabel: '已复制' }}
+          />
+        )}
+        {streaming && message.content === '' && message.reasoning === undefined && (
+          <div className={css.typing} aria-label="正在生成"><i /><i /><i /></div>
+        )}
+        {message.sources !== undefined && message.sources.length > 0 && <Sources sources={message.sources} />}
+        {message.status === 'stopped' && <div className={css.messageStatus}>已停止生成</div>}
+        {message.status === 'error' && <div className={css.messageError}>{message.error ?? '生成失败'}</div>}
+        {!streaming && content !== '' && (
+          <div className={`${css.messageActions} ${css.assistantMessageActions}`}>
+            <ActionButton
+              label={copied ? '已复制' : '复制'}
+              disabled={actionsDisabled}
+              onClick={() => { void copy(content) }}
+            >
+              {copied ? <IconCheckOutline16 size={16} /> : <IconCopyOutline16 size={16} />}
+            </ActionButton>
+            <ActionButton
+              label="重新生成"
+              disabled={actionsDisabled}
+              onClick={() => { void controller.regenerateMessage(message.id).catch(() => {}) }}
+            >
+              <IconRefreshOutline16 size={16} />
+            </ActionButton>
+            <ActionButton
+              label={rating === 'like' ? '取消喜欢' : '喜欢'}
+              pressed={rating === 'like'}
+              disabled={actionsDisabled}
+              onClick={() => { setRating(current => current === 'like' ? undefined : 'like') }}
+            >
+              {rating === 'like' ? <IconLikeFill16 size={16} /> : <IconLikeOutline16 size={16} />}
+            </ActionButton>
+            <ActionButton
+              label={rating === 'dislike' ? '取消不喜欢' : '不喜欢'}
+              pressed={rating === 'dislike'}
+              disabled={actionsDisabled}
+              onClick={toggleDislike}
+            >
+              {rating === 'dislike'
+                ? <IconDislikeFill16 size={16} />
+                : <IconDislikeOutline16 size={16} />}
+            </ActionButton>
+          </div>
+        )}
+      </article>
+      <Modal
+        open={feedbackOpen}
+        title="反馈"
+        closeLabel="关闭反馈"
+        className={css.feedbackDialog!}
+        headless
+        onClose={closeFeedback}
+      >
+        <div className={css.feedbackContent}>
+          <h2 className={css.feedbackTitle}>反馈</h2>
+          <div className={css.feedbackReasons} role="group" aria-label="不喜欢的原因">
+            {DISLIKE_REASONS.map(reason => (
+              <button
+                key={reason}
+                type="button"
+                className={css.feedbackReason}
+                aria-pressed={feedbackReason === reason}
+                onClick={() => {
+                  setFeedbackReason(current => current === reason ? undefined : reason)
+                }}
+              >
+                {reason}
+              </button>
+            ))}
+          </div>
+          <textarea
+            autoFocus
+            className={css.feedbackTextarea}
+            aria-label="反馈说明"
+            placeholder="我们想知道你对此回答不满意的原因，你认为更好的回答是什么？"
+            value={feedbackNote}
+            maxLength={2000}
+            onChange={event => { setFeedbackNote(event.target.value) }}
+          />
+          <div className={css.feedbackFooter}>
+            <Button variant="outline" onClick={closeFeedback}>取消</Button>
+            <Button variant="primary" onClick={submitFeedback}>提交</Button>
+          </div>
+        </div>
+      </Modal>
+    </>
+  )
+}
+
+function MessageView({
+  message,
+  controller,
+  actionsDisabled,
+}: {
+  message: ChatMessage
+  controller: DesktopChatController
+  actionsDisabled: boolean
+}) {
+  return message.role === 'user'
+    ? <UserMessageView message={message} controller={controller} actionsDisabled={actionsDisabled} />
+    : <AssistantMessageView message={message} controller={controller} actionsDisabled={actionsDisabled} />
 }
 
 function SignedOut({ controller, message }: { controller: DesktopChatController; message?: string | undefined }) {
@@ -478,7 +732,14 @@ export function DeepSeekChat({ controller }: DeepSeekChatProps) {
         )}
         {conversation !== undefined && conversation.messages.length > 0 && (
           <div className={css.messages}>
-            {conversation.messages.map(message => <MessageView key={message.id} message={message} />)}
+            {conversation.messages.map(message => (
+              <MessageView
+                key={message.id}
+                message={message}
+                controller={controller}
+                actionsDisabled={snapshot.sendPending || snapshot.activeRequestId !== undefined}
+              />
+            ))}
             {snapshot.failedRequestId !== undefined && (
               <div className={css.retryRow}>
                 <Button

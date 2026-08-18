@@ -1,6 +1,7 @@
 import type {
   ChatOptions,
   DesktopChatUiState,
+  EditMessageRequest,
   SendMessageRequest,
 } from '../../shared/deepseek-chat'
 
@@ -64,6 +65,20 @@ export function validateSendRequest(value: unknown): SendMessageRequest {
     ...(candidate.conversationId === undefined
       ? {}
       : { conversationId: validateId(candidate.conversationId, '对话 ID') }),
+    prompt,
+    options: validateOptions(candidate.options),
+  }
+}
+
+export function validateEditMessageRequest(value: unknown): EditMessageRequest {
+  if (value === null || typeof value !== 'object') throw new Error('编辑请求无效')
+  const candidate = value as Record<string, unknown>
+  if (typeof candidate.prompt !== 'string') throw new Error('消息内容无效')
+  const prompt = candidate.prompt.trim()
+  if (prompt === '' || prompt.length > MAX_PROMPT_LENGTH) throw new Error('消息长度无效')
+  return {
+    conversationId: validateId(candidate.conversationId, '对话 ID'),
+    messageId: validateId(candidate.messageId, '消息 ID'),
     prompt,
     options: validateOptions(candidate.options),
   }

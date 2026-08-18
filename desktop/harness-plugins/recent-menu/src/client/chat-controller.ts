@@ -262,6 +262,74 @@ export class DesktopChatController {
     }
   }
 
+  public async editMessage(messageId: string, prompt: string): Promise<void> {
+    const conversationId = this.snapshot.activeConversationId
+    const normalized = prompt.trim()
+    if (conversationId === undefined || normalized === ''
+      || this.snapshot.auth.state !== 'signed-in'
+      || this.requests.has(conversationId)
+      || this.pendingSends.has(conversationId)) return
+    const source = this.details.get(conversationId)
+    const messageIndex = source?.messages.findIndex(message => message.id === messageId) ?? -1
+    const edited = source?.messages[messageIndex]
+    if (source === undefined || edited?.role !== 'user') throw new Error('只能编辑用户消息')
+
+    const accountRevision = this.accountRevision
+    const selectionRevision = this.selectionRevision
+    this.pendingSends.add(conversationId)
+    this.patch({ conversationError: undefined, sendPending: true })
+    try {
+      const editMessage = this.bridge.editMessage
+      if (typeof editMessage !== 'function') {
+        throw new Error('应用组件已更新，请完全退出并重新打开 DeepSeek Harness 后重试')
+      }
+      const remote = await this.bridge.getConversation(conversationId)
+      if (accountRevision !== this.accountRevision) return
+      const sameId = remote.messages.find(message => message.id === edited.id && message.role === 'user')
+      const indexed = remote.messages[messageIndex]
+      const sameIndex = indexed?.role === 'user' && indexed.content === edited.content
+        ? indexed
+        : undefined
+      const sameContent = remote.messages.findLast(message => (
+        message.role === 'user' && message.content === edited.content
+      ))
+      const remoteMessage = sameId ?? sameIndex ?? sameContent
+      if (remoteMessage === undefined) throw new Error('找不到要编辑的消息，请刷新对话后重试')
+      const receipt = await editMessage({
+        conversationId,
+        messageId: remoteMessage.id,
+        prompt: normalized,
+        options: { ...this.snapshot.options },
+      })
+      if (accountRevision !== this.accountRevision) return
+      this.adoptEditedReceipt(
+        receipt,
+        normalized,
+        messageId,
+        source,
+        selectionRevision,
+      )
+    } catch (error) {
+      if (accountRevision === this.accountRevision
+        && this.isSelected(conversationId, selectionRevision)) {
+        this.patch({ conversationError: errorMessage(error) })
+      }
+      throw error
+    } finally {
+      this.pendingSends.delete(conversationId)
+      if (this.snapshot.activeConversationId === conversationId) this.patch({ sendPending: false })
+    }
+  }
+
+  public async regenerateMessage(messageId: string): Promise<void> {
+    const conversation = this.snapshot.conversation
+    const assistantIndex = conversation?.messages.findIndex(message => message.id === messageId) ?? -1
+    if (conversation === undefined || conversation.messages[assistantIndex]?.role !== 'assistant') return
+    const user = conversation.messages.slice(0, assistantIndex).findLast(message => message.role === 'user')
+    if (user === undefined) throw new Error('找不到对应的用户消息')
+    await this.editMessage(user.id, user.content)
+  }
+
   public async stop(): Promise<void> {
     const requestId = this.snapshot.activeRequestId
     if (requestId === undefined) return
@@ -504,6 +572,43 @@ export class DesktopChatController {
         sendPending: false,
       })
       this.persistUiState({ mode: 'chat', conversationId: receipt.conversationId })
+    }
+    this.replayEarlyEvents(receipt)
+    this.flushPending()
+  }
+
+  private adoptEditedReceipt(
+    receipt: SendMessageReceipt,
+    prompt: string,
+    editedMessageId: string,
+    sourceDetail: ConversationDetail,
+    selectionRevision: number,
+  ): void {
+    const latest = this.details.get(receipt.conversationId) ?? sourceDetail
+    const messageIndex = latest.messages.findIndex(message => message.id === editedMessageId)
+    if (messageIndex < 0) throw new Error('要编辑的消息已发生变化，请重试')
+    const detail: ConversationDetail = {
+      ...latest,
+      messages: [
+        ...latest.messages.slice(0, messageIndex),
+        { id: receipt.userMessageId, role: 'user', content: prompt, status: 'complete' },
+        { id: receipt.assistantMessageId, role: 'assistant', content: '', status: 'streaming' },
+      ],
+    }
+    this.details.set(receipt.conversationId, detail)
+    this.requests.set(receipt.conversationId, {
+      requestId: receipt.requestId,
+      messageId: receipt.assistantMessageId,
+      lastSequence: 0,
+    })
+    this.failed.delete(receipt.conversationId)
+    if (this.isSelected(receipt.conversationId, selectionRevision)) {
+      this.patch({
+        conversation: detail,
+        conversationPhase: 'ready',
+        activeRequestId: receipt.requestId,
+        failedRequestId: undefined,
+      })
     }
     this.replayEarlyEvents(receipt)
     this.flushPending()

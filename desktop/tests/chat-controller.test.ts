@@ -9,6 +9,7 @@ import type {
   DesktopChatEvent,
   DesktopChatRuntimeState,
   DesktopChatUiState,
+  EditMessageRequest,
   SendMessageReceipt,
   SendMessageRequest,
 } from '../src/shared/deepseek-chat'
@@ -54,6 +55,7 @@ interface BridgeHarness {
   bridge: DeepSeekChatBridge
   emit: (event: DesktopChatEvent) => void
   calls: {
+    edit: EditMessageRequest[]
     send: SendMessageRequest[]
     retry: string[]
     stop: string[]
@@ -65,6 +67,7 @@ interface BridgeHarness {
   setPage: (page: ConversationPage) => void
   setDetail: (detail: ConversationDetail) => void
   setDelete: (handler: (conversationId: string) => Promise<void>) => void
+  setEdit: (handler: (request: EditMessageRequest) => Promise<SendMessageReceipt>) => void
   setInitialUiState: (state: DesktopChatUiState) => void
   setRename: (handler: (conversationId: string, title: string) => Promise<void>) => void
   setRuntime: (runtime: DesktopChatRuntimeState) => void
@@ -94,6 +97,12 @@ function createBridgeHarness(): BridgeHarness {
     userMessageId: 'user_1',
     assistantMessageId: 'assistant_1',
   })
+  let edit = async (): Promise<SendMessageReceipt> => ({
+    requestId: 'request_edit',
+    conversationId: 'session_1',
+    userMessageId: 'user_edit',
+    assistantMessageId: 'assistant_edit',
+  })
   let retry = async (): Promise<SendMessageReceipt> => ({
     requestId: 'request_2',
     conversationId: 'session_1',
@@ -101,6 +110,7 @@ function createBridgeHarness(): BridgeHarness {
     assistantMessageId: 'assistant_2',
   })
   const calls = {
+    edit: [] as EditMessageRequest[],
     send: [] as SendMessageRequest[],
     retry: [] as string[],
     stop: [] as string[],
@@ -120,6 +130,10 @@ function createBridgeHarness(): BridgeHarness {
     sendMessage: async request => {
       calls.send.push(request)
       return await send(request)
+    },
+    editMessage: async request => {
+      calls.edit.push(request)
+      return await edit(request)
     },
     stopGeneration: async requestId => { calls.stop.push(requestId) },
     retryMessage: async requestId => {
@@ -150,6 +164,7 @@ function createBridgeHarness(): BridgeHarness {
     setPage: value => { page = value },
     setDetail: value => { detail = value },
     setDelete: handler => { remove = handler },
+    setEdit: handler => { edit = handler },
     setInitialUiState: value => { uiState = value },
     setRename: handler => { rename = handler },
     setRuntime: value => { runtime = value },
@@ -157,6 +172,93 @@ function createBridgeHarness(): BridgeHarness {
     setRetry: handler => { retry = handler },
   }
 }
+
+test('controller edits a user turn and truncates the following branch', async () => {
+  const harness = createBridgeHarness()
+  harness.setDetail({
+    id: 'session_1',
+    title: 'Fixture branch',
+    messages: [
+      { id: '1', role: 'user', content: 'First question', status: 'complete' },
+      { id: '2', role: 'assistant', content: 'First answer', status: 'complete' },
+      { id: '3', role: 'user', content: 'Old question', status: 'complete' },
+      { id: '4', role: 'assistant', content: 'Old answer', status: 'complete' },
+    ],
+  })
+  const controller = new DesktopChatController(harness.bridge, () => {})
+  controller.initialize()
+  await settle()
+  controller.activate('session_1')
+  await settle()
+
+  await controller.editMessage('3', 'Edited question')
+
+  assert.deepEqual(harness.calls.edit, [{
+    conversationId: 'session_1',
+    messageId: '3',
+    prompt: 'Edited question',
+    options: { thinkingEnabled: false, searchEnabled: true },
+  }])
+  assert.deepEqual(controller.getSnapshot().conversation?.messages, [
+    { id: '1', role: 'user', content: 'First question', status: 'complete' },
+    { id: '2', role: 'assistant', content: 'First answer', status: 'complete' },
+    { id: 'user_edit', role: 'user', content: 'Edited question', status: 'complete' },
+    { id: 'assistant_edit', role: 'assistant', content: '', status: 'streaming' },
+  ])
+  controller.dispose()
+})
+
+test('controller regenerates an assistant turn from its preceding user message', async () => {
+  const harness = createBridgeHarness()
+  harness.setDetail({
+    id: 'session_1',
+    title: 'Fixture branch',
+    messages: [
+      { id: '1', role: 'user', content: 'Question', status: 'complete' },
+      { id: '2', role: 'assistant', content: 'Answer', status: 'complete' },
+    ],
+  })
+  const controller = new DesktopChatController(harness.bridge, () => {})
+  controller.initialize()
+  await settle()
+  controller.activate('session_1')
+  await settle()
+
+  await controller.regenerateMessage('2')
+
+  assert.equal(harness.calls.edit.length, 1)
+  assert.equal(harness.calls.edit[0]?.messageId, '1')
+  assert.equal(harness.calls.edit[0]?.prompt, 'Question')
+  controller.dispose()
+})
+
+test('controller explains that a stale preload must be restarted before editing', async () => {
+  const harness = createBridgeHarness()
+  harness.setDetail({
+    id: 'session_1',
+    title: 'Fixture branch',
+    messages: [
+      { id: '1', role: 'user', content: 'Question', status: 'complete' },
+      { id: '2', role: 'assistant', content: 'Answer', status: 'complete' },
+    ],
+  })
+  Reflect.deleteProperty(harness.bridge, 'editMessage')
+  const controller = new DesktopChatController(harness.bridge, () => {})
+  controller.initialize()
+  await settle()
+  controller.activate('session_1')
+  await settle()
+
+  await assert.rejects(
+    controller.regenerateMessage('2'),
+    /完全退出并重新打开 DeepSeek Harness/,
+  )
+  assert.match(
+    controller.getSnapshot().conversationError ?? '',
+    /完全退出并重新打开 DeepSeek Harness/,
+  )
+  controller.dispose()
+})
 
 test('controller ignores a stale startup auth result after a signed-out event', async () => {
   const harness = createBridgeHarness()

@@ -6,6 +6,7 @@ export const DEEPSEEK_CHAT_IPC = {
   getConversation: 'deepseek-chat:get-conversation',
   createConversation: 'deepseek-chat:create-conversation',
   sendMessage: 'deepseek-chat:send-message',
+  editMessage: 'deepseek-chat:edit-message',
   stopGeneration: 'deepseek-chat:stop-generation',
   retryMessage: 'deepseek-chat:retry-message',
   renameConversation: 'deepseek-chat:rename-conversation',
@@ -65,6 +66,13 @@ export interface ConversationPage {
 
 export interface SendMessageRequest {
   conversationId?: string | undefined
+  prompt: string
+  options: ChatOptions
+}
+
+export interface EditMessageRequest {
+  conversationId: string
+  messageId: string
   prompt: string
   options: ChatOptions
 }
@@ -150,6 +158,7 @@ export interface DeepSeekChatBridge {
   getConversation: (conversationId: string) => Promise<ConversationDetail>
   createConversation: () => Promise<ConversationSummary>
   sendMessage: (request: SendMessageRequest) => Promise<SendMessageReceipt>
+  editMessage: (request: EditMessageRequest) => Promise<SendMessageReceipt>
   stopGeneration: (requestId: string) => Promise<void>
   retryMessage: (requestId: string) => Promise<SendMessageReceipt>
   renameConversation: (conversationId: string, title: string) => Promise<number>
