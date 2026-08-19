@@ -44,7 +44,7 @@ pnpm dev
 DSH_HOME=/absolute/path/to/dsh-home pnpm dev
 ```
 
-## 本地 OpenAI 网关
+## DeepSeek Web OpenAI 本地网关
 
 桌面端默认在 `127.0.0.1:8000` 启动仅限本机访问的 OpenAI 兼容服务。网关复用应用内 DeepSeek Web 登录状态，并使用安装实例专属 Bearer Key 鉴权。
 
