@@ -1,140 +1,134 @@
-# DeepSeek Desktop Workspace
+# DeepSeek Desktop
 
-基于 DeepSeek Harness 与 Electron 的本地桌面工作区，在项目模式之外集成了 DeepSeek Web 纯对话模式，并提供仅监听本机的 OpenAI 兼容网关。
+**一个桌面入口，连接 Harness 项目工作区、DeepSeek Web 对话和本地 OpenAI API。**
 
-> [!WARNING]
-> 本项目为非官方项目，仅供个人学习、技术研究与交流使用，禁止用于任何商业用途，也不得用于任何违反法律法规、侵犯他人合法权益或从事违法犯罪活动的场景。使用者应自行遵守所在地法律法规、DeepSeek 服务条款及相关平台规则，并自行承担使用本项目产生的责任。
->
-> 本项目与 DeepSeek 官方无隶属、授权或合作关系。项目中涉及的名称、商标及其他权利归其各自权利人所有。如有内容侵犯了您的合法权益，请通过 Issue 联系，核实后将及时删除相关内容或下架项目。
+把需要浏览器登录的 DeepSeek 对话带到桌面，也可以让支持 OpenAI 协议的客户端通过 `localhost` 调用 DeepSeek Web。
 
-## 使用提醒
+## 你可以做什么
 
-> [!CAUTION]
-> DeepSeek 官方风控可能较严格。当前项目仅支持登录一个 DeepSeek Web 账号，不提供多账号管理或轮询功能；同一账号同时进行的请求请控制在 2 个以内。请勿通过短时间大量请求、频繁登录登出或高并发调用来规避服务限制，账号被限制、封禁或服务中断均由服务方决定，本项目不保证可以避免此类情况。
->
-> 如果将本地网关配置到 Chatbox、RikkaHub 等第三方客户端，请不要点击“测试连接”。这类客户端的探测请求可能触发额外的 Web API 请求或风控检查；建议确认配置后直接发送一条最小测试消息，并遵守 DeepSeek 服务条款。
-
-## 功能概览
-
-### 项目模式
-
-- 保留 Harness 的完整项目工作区与 Agent 能力。
-- `harness/` 和 `desktop/` 相互独立，桌面启动器不会修改 Harness 源码。
-- Harness、桌面端和扩展共享同一个 `DSH_HOME`，默认路径为 `~/.dsh`。
+| 模式 | 适合场景 | 核心能力 |
+| --- | --- | --- |
+| **项目模式** | 编程、文件处理、Agent 工作流 | 使用 Harness 项目工作区与扩展生态 |
+| **纯对话模式** | 日常问答、深度思考、联网搜索 | 快速 / 专家 / 识图，流式输出、Markdown、历史同步 |
+| **本地 OpenAI 网关** | 在其他客户端或自己的脚本中调用 | `chat/completions`、`responses`、流式输出、附件与工具调用兼容 |
 
 ### 纯对话模式
 
-侧边栏提供「新建纯对话」和 DeepSeek Web 最近对话列表。首次使用时会在应用内打开 DeepSeek 官方登录页，登录成功后即可直接对话。
+侧边栏提供「新建纯对话」和 DeepSeek Web 最近对话。登录一次后，可以直接使用：
 
-- 支持快速模式、专家模式和识图模式。
-- 支持深度思考、智能搜索、Markdown、代码块与流式输出。
-- 支持图片和文件上传；专家模式不支持附件。
-- 支持停止生成、重试、编辑、重命名、删除及历史对话同步。
-- 对话、标题和删除状态以 DeepSeek 服务端为准，本地不另建聊天记录数据库。
+- 快速模式、专家模式、识图模式
+- 深度思考、智能搜索、Markdown 与代码块
+- 图片和文件上传（专家模式不支持附件）
+- 停止生成、重试、编辑、重命名、删除和历史对话同步
 
-登录信息保存在 Electron 独立的 `persist:deepseek-chat` 分区中，不会传给页面渲染进程；退出登录只会清理该应用的专用登录分区，不影响系统浏览器。
+对话数据、标题和删除状态以 DeepSeek 服务端为准，本地不另建聊天记录数据库。登录信息保存在独立的 Electron `persist:deepseek-chat` 分区中，不会传给页面渲染进程。
 
-### DeepSeek Web OpenAI 本地网关
+## 30 秒启动
 
-桌面端将当前 DeepSeek Web 登录会话封装为 OpenAI 兼容接口，默认启用并监听 `127.0.0.1:8000`。服务只接受带有安装实例专属 Bearer Key 的本机请求。
-
-目前主要支持：
-
-- `GET /v1/models`
-- `POST /v1/chat/completions`
-- `POST /v1/responses`
-- 流式输出、结构化输出、附件，以及 Responses 的存储和后台任务能力
-- Function Tool 调用兼容；该能力通过结构化提示模拟，并非 DeepSeek Web 原生 Tool Calling
-
-从侧边栏「最近」标题旁的设置按钮或托盘菜单打开「本地 API 设置」，可以启停服务、修改端口、复制 Base URL 和 API Key，或重新生成 Key。端口被占用时服务不会自动更换端口，以免已保存的客户端配置失效。
-
-OpenAI 兼容客户端可使用以下配置：
-
-| 配置项 | 值 |
-| --- | --- |
-| Base URL | `http://127.0.0.1:8000/v1` |
-| API Key | 从「本地 API 设置」中复制 |
-| Model | `deepseek-chat`，其他可用模型以 `/v1/models` 返回为准 |
-
-调用示例：
-
-```sh
-curl http://127.0.0.1:8000/v1/responses \
-  -H "Authorization: Bearer <在本地 API 设置中复制的 Key>" \
-  -H "Content-Type: application/json" \
-  -d '{"model":"deepseek-chat","input":"你好，请介绍一下你自己。"}'
-```
-
-使用网关前需要先在桌面端登录 DeepSeek。每次 API 请求会创建独立的临时 DeepSeek 云端会话，并在请求结束后删除；异常退出后的待清理会话会在后续自动处理。网关依赖 DeepSeek Web 私有协议，因此不保证与官方 OpenAI API 完全一致，仍受账号并发限制、服务端风控和 DeepSeek 服务条款约束。
-
-## 环境要求
-
-- Node.js `^22.19.0` 或 `>=24.0.0`
-- pnpm `11.7.0`（项目已在 `package.json` 中声明）
-- 使用纯对话模式或本地网关时，需要可正常登录的 DeepSeek Web 账号
-
-项目包含 `.nvmrc`。使用 nvm 时首次执行 `nvm install`，之后统一启动器会自动使用已安装的 Node.js 版本。
-
-## 一条命令启动
+环境要求：Node.js `^22.19.0` 或 `>=24.0.0`，pnpm `11.7.0`。项目包含 `.nvmrc`，使用 nvm 时首次执行 `nvm install` 即可。
 
 ```sh
 cd deepseek
 pnpm dev
 ```
 
-首次运行会自动完成：
+首次运行会自动安装依赖、构建 Harness 并启动 Electron。启动后：
 
-1. 安装 `harness` 依赖
-2. 安装 `desktop` 依赖
-3. 构建 Harness（仅在构建产物不存在时）
-4. 启动 Electron 桌面端
+1. 在应用内登录 DeepSeek。
+2. 侧边栏选择项目会话，或点击「新建纯对话」。
+3. 需要给其他客户端使用时，打开「本地 API 设置」，复制 Base URL 和 API Key。
 
-需要隔离环境时，可以在命令前设置自定义 `DSH_HOME`：
+需要隔离配置时，可以使用独立的 Harness home：
 
 ```sh
 DSH_HOME=/absolute/path/to/dsh-home pnpm dev
 ```
 
+## 本地 OpenAI 网关
+
+桌面端默认在 `127.0.0.1:8000` 启动仅限本机访问的 OpenAI 兼容服务。网关复用应用内 DeepSeek Web 登录状态，并使用安装实例专属 Bearer Key 鉴权。
+
+### 客户端配置
+
+| 配置项 | 值 |
+| --- | --- |
+| Base URL | `http://127.0.0.1:8000/v1` |
+| API Key | 从「本地 API 设置」复制 |
+| Model | `deepseek-chat`，其他模型以 `/v1/models` 返回为准 |
+| 推荐协议 | `openai-responses`；同时支持 `openai-completions` |
+
+可用接口包括：
+
+- `GET /v1/models`
+- `POST /v1/chat/completions`
+- `POST /v1/responses`
+- Responses 流式输出、存储、后台任务、输入压缩和输入条目查询
+
+示例：
+
+```sh
+curl http://127.0.0.1:8000/v1/responses \
+  -H "Authorization: Bearer <从本地 API 设置复制的 Key>" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"deepseek-chat","input":"你好，请介绍一下你自己。"}'
+```
+
+在「本地 API 设置」中可以启停服务、修改端口、复制地址和密钥，或重新生成密钥。端口被占用时不会自动换端口，以免已保存的客户端配置失效。
+
+网关会为每次请求创建临时 DeepSeek 云端会话，并在结束后清理；异常退出后的待清理会话会在后续处理。Function Tool 调用通过结构化提示模拟，可靠性与原生 Tool Calling 不同；DeepSeek Web 私有协议也可能变化。
+
+## 使用前必读
+
+> [!CAUTION]
+> DeepSeek 官方风控可能较严格。当前项目**仅支持一个 DeepSeek Web 账号**，没有多账号管理或轮询功能；同一账号同时进行的请求请控制在 **2 个以内**。请避免短时间大量请求、频繁登录登出和高并发调用，账号限制、封禁或服务中断由服务方决定，本项目不保证可以避免。
+>
+> 如果把本地网关配置到 Chatbox、RikkaHub 等第三方客户端，请不要点击“测试连接”。探测请求可能触发额外的 Web API 请求或风控检查；建议确认配置后直接发送一条最小测试消息。
+
+本项目依赖 DeepSeek Web 私有接口，不是 DeepSeek 官方客户端，也不保证与官方 OpenAI API 完全兼容。使用前请确认符合 DeepSeek 当前服务条款；账号、请求内容和调用频率由使用者自行负责。
+
+## 非官方项目声明
+
+> [!WARNING]
+> 本项目仅供个人学习、技术研究与交流使用，禁止用于商业用途，不得用于违法犯罪或侵犯他人合法权益的活动。使用者应遵守所在地法律法规、DeepSeek 服务条款及相关平台规则，并自行承担使用本项目产生的责任。
+>
+> 本项目与 DeepSeek 官方无隶属、授权或合作关系。项目中涉及的名称、商标及其他权利归各自权利人所有。如有内容侵犯您的合法权益，请通过 Issue 联系；核实后将及时删除相关内容或下架项目。
+
 ## 常用命令
 
 ```sh
-pnpm setup                         # 只安装并准备，不启动
+pnpm setup                         # 安装并准备，不启动
 pnpm build                         # 生成当前系统/架构的安装包
-pnpm build:app                     # 只编译 Electron，不生成安装包
-pnpm build:mac                     # 在 Mac 上生成当前架构的 DMG 和 ZIP
-pnpm build:win                     # 在 Windows 上生成当前架构的 NSIS 安装包
-pnpm extension:add -- <package>    # 显式安装 Harness Web profile 扩展
+pnpm build:app                     # 只编译 Electron
+pnpm build:mac                     # macOS DMG + ZIP
+pnpm build:win                     # Windows NSIS 安装包
+pnpm extension:add -- <package>    # 安装 Harness Web profile 扩展
 ```
 
-例如安装扩展后启动：
+例如：
 
 ```sh
 pnpm extension:add -- github:deepseek-harness/turtle-ui
 pnpm dev
 ```
 
-## 构建说明
+## 构建与项目结构
 
-发行文件输出到 `desktop/dist/`。安装包自带 Harness 生产运行时和固定版本的 Node.js，不依赖目标机器预装 Node.js。打包不会执行扩展安装或更新，也不会把 `DSH_HOME` 打进安装包；应用升级后会继续使用原来的 `~/.dsh`，已安装扩展无需重装。
+发行文件输出到 `desktop/dist/`。安装包自带 Harness 生产运行时和固定版本的 Node.js，不依赖目标机器预装 Node.js；构建不会把 `DSH_HOME` 或用户扩展打进安装包。Windows 和 macOS 产物需要在对应系统与架构上构建。
 
-本地包默认不签名。Harness 包含原生依赖，为避免生成可以安装但无法运行的包，构建脚本会拒绝跨系统或跨架构打包：Windows 包必须在 Windows 上构建，macOS 包必须在对应架构的 Mac 上构建。
-
-正式发布 macOS 版本时，准备好 Developer ID 证书或 `CSC_*` 环境变量后执行：
+macOS 正式签名构建：
 
 ```sh
 DEEPSEEK_SIGN=1 pnpm build:mac
 ```
 
-构建流程会额外执行 macOS 签名完整性校验，公证仍需在发行流程中完成。
-
-## 项目结构
+公证仍需在发行流程中单独完成。
 
 ```text
 deepseek/
-├── desktop/    Electron 桌面端、纯对话模式和本地 OpenAI 兼容网关
+├── desktop/    Electron 桌面端、纯对话模式、本地 OpenAI 网关
 ├── harness/    DeepSeek Harness 工作区
-├── scripts/    统一启动、运行时装载、验证与打包脚本
+├── scripts/    启动、运行时装载、验证与打包脚本
 └── README.md
 ```
 
-桌面端的实现与开发细节见 [`desktop/README.md`](desktop/README.md)。
+桌面端开发细节见 [`desktop/README.md`](desktop/README.md)。
